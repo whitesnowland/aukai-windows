@@ -1,0 +1,8 @@
+bin/
+obj/
+dist/
+mockup/
+AppPackages/
+BundleArtifacts/
+.vs/
+.DS_Store
