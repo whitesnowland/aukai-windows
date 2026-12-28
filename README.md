@@ -1,0 +1,40 @@
+# Aukai Windows
+
+Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 8) + WinUI 3 (Windows App SDK 1.7)** para o assistente pessoal **Aukai**, seguindo o contrato comportamental definido em [`docs/specs/windows-interface.md`](docs/specs/windows-interface.md).
+
+---
+
+## Principais Capacidades (`v0.2.0`)
+
+- **Design nativo Windows 10/11 (Fluent + WinUI 3):** titlebar nativa customizada (`ExtendsContentIntoTitleBar`) integrando o seletor `● Aukai ▾` ao lado dos botões nativos de janela e Snap Layouts, com material **Mica** no Windows 11 e fallback limpo no Windows 10.
+- **Pronto para MSIX / Microsoft Store:** inclui `src/AukaiApp/Package.appxmanifest` com suporte mínimo Windows 10 1809 (`10.0.17763.0`) e `runFullTrust`, além de build local *unpackaged* (`WindowsPackageType=None`) sem necessidade de certificado.
+- **Descoberta silenciosa na abertura:** busca automaticamente assistentes disponíveis neste computador e na rede privada (Tailscale) antes de exibir opções.
+- **Prioridade ao assistente na rede privada:** quando já existe um assistente pronto na rede privada, oferece conexão direta sem ligar o ambiente local.
+- **Verificação e preparo local automático (Docker Desktop):** se o Docker Desktop estiver fechado/parado, tenta iniciá-lo automaticamente com opções de **Cancelar** e **Tentar novamente**, e conduz o preparo em etapas legíveis (`Verificando ambiente` → `Preparando assistente` → `Conectando`) com detalhes técnicos recolhidos.
+- **Login oficial guiado sem captura de tokens:** abre o navegador padrão para o login oficial do Antigravity e oferece campo simples para concluir a autorização, sem armazenar nem exibir credenciais.
+- **Conversa em texto/Markdown:** renderização via `RichTextBlock` com blocos de código, indicador de resposta em andamento e banner inline de reconexão em caso de queda.
+
+---
+
+## Pré-requisitos
+
+- **Desenvolvimento / Build:** Windows 10 (1809+) ou Windows 11 + `.NET 8 SDK` (`dotnet`) + `Windows App Runtime 1.7`.
+- **Execução local do assistente:** **Docker Desktop** instalado (opcional se for conectar apenas a um assistente em outro dispositivo na rede privada).
+
+---
+
+## Build, Execução e Testes
+
+```powershell
+# Compilar o app WinUI 3 em dist/Aukai.exe (modo local unpackaged)
+.\build-windows-app.ps1
+
+# Compilar preparando pacote MSIX (para distribuição Microsoft Store)
+.\build-windows-app.ps1 -Msix
+
+# Executar o aplicativo nativo WinUI 3
+.\dist\Aukai.exe
+
+# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 30 testes BDD)
+.\tests\verify-windows-app.ps1
+```
