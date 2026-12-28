@@ -1,0 +1,475 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace AukaiWindowsCore
+{
+    public class AppController
+    {
+        private readonly IPreferencesStore _prefsStore;
+        private readonly IRuntimeClient _runtimeClient;
+        private readonly IDiscoveryService _discoveryService;
+        private readonly ILocalEnvironmentManager _localEnv;
+        private readonly Func<IAcpSessionClient> _acpFactory;
+
+        private IAcpSessionClient _activeSession;
+        private CancellationTokenSource _localOpCts;
+        private Func<Task> _lastRetryAction;
+
+        public AppScreenState CurrentScreen { get; private set; }
+        public ConnectionStatus Status { get; private set; }
+        public AssistantEndpoint ActiveEndpoint { get; private set; }
+        public List<AssistantEndpoint> DiscoveredEndpoints { get; private set; }
+        public List<ChatMessage> Messages { get; private set; }
+        public string ActiveLoginUrl { get; private set; }
+        public string LastHumanError { get; private set; }
+        public string LastTechnicalDetails { get; private set; }
+        public LocalEnvProgress LastProgress { get; private set; }
+
+        public event Action StateChanged;
+        public event Action<LocalEnvProgress> ProgressUpdated;
+        public event Action<string> AssistantChunkReceived;
+
+        public AppController(
+            IPreferencesStore prefsStore,
+            IRuntimeClient runtimeClient,
+            IDiscoveryService discoveryService,
+            ILocalEnvironmentManager localEnv,
+            Func<IAcpSessionClient> acpFactory = null)
+        {
+            _prefsStore = prefsStore;
+            _runtimeClient = runtimeClient;
+            _discoveryService = discoveryService;
+            _localEnv = localEnv;
+            _acpFactory = acpFactory ?? (delegate { return (IAcpSessionClient)new AcpSessionClient(); });
+
+            CurrentScreen = AppScreenState.Discovering;
+            Status = ConnectionStatus.Disconnected;
+            DiscoveredEndpoints = new List<AssistantEndpoint>();
+            Messages = new List<ChatMessage>();
+        }
+
+        private void NotifyStateChanged()
+        {
+            var handler = StateChanged;
+            if (handler != null) handler();
+        }
+
+        public async Task StartupAsync(CancellationToken ct = default(CancellationToken))
+        {
+            LastHumanError = null;
+            LastTechnicalDetails = null;
+            CurrentScreen = AppScreenState.Discovering;
+            Status = ConnectionStatus.Connecting;
+            NotifyStateChanged();
+
+            var prefs = _prefsStore.Load();
+            if (prefs != null && !string.IsNullOrWhiteSpace(prefs.DefaultBaseUrl))
+            {
+                var origin = string.Equals(prefs.DefaultOrigin, RuntimeOrigin.PrivateNetwork.ToString(), StringComparison.OrdinalIgnoreCase)
+                    ? RuntimeOrigin.PrivateNetwork
+                    : RuntimeOrigin.Local;
+
+                var savedHealth = await _runtimeClient.CheckHealthAsync(prefs.DefaultBaseUrl, DiscoveryService.DefaultScanTimeout, ct).ConfigureAwait(false);
+                var savedEndpoint = new AssistantEndpoint
+                {
+                    BaseUrl = prefs.DefaultBaseUrl,
+                    DisplayName = string.IsNullOrWhiteSpace(prefs.DefaultDisplayName) ? "Aukai" : prefs.DefaultDisplayName,
+                    Origin = origin,
+                    Health = savedHealth
+                };
+
+                if (savedHealth != null)
+                {
+                    await ConnectToEndpointAsync(savedEndpoint, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // Local default assistant: check & auto-start Docker Desktop / local runtime (BR-03, Scenario 2)
+                if (origin == RuntimeOrigin.Local)
+                {
+                    ActiveEndpoint = savedEndpoint;
+                    await StartLocalAsync(false).ConfigureAwait(false);
+                    return;
+                }
+
+                // Remote saved default is offline (BR-05, Scenario 9)
+                ActiveEndpoint = savedEndpoint;
+                _lastRetryAction = delegate { return StartupAsync(); };
+                Status = ConnectionStatus.Offline;
+                CurrentScreen = AppScreenState.DefaultOffline;
+                NotifyStateChanged();
+                return;
+            }
+
+            await RescanAssistantsAsync(ct).ConfigureAwait(false);
+        }
+
+        public async Task RescanAssistantsAsync(CancellationToken ct = default(CancellationToken))
+        {
+            LastHumanError = null;
+            CurrentScreen = AppScreenState.Discovering;
+            Status = ConnectionStatus.Connecting;
+            NotifyStateChanged();
+
+            var found = await _discoveryService.DiscoverAsync(ct).ConfigureAwait(false);
+            DiscoveredEndpoints = found;
+
+            if (found.Count == 0)
+            {
+                Status = ConnectionStatus.Disconnected;
+                CurrentScreen = AppScreenState.WelcomeChoice;
+                NotifyStateChanged();
+                return;
+            }
+
+            if (found.Count == 1)
+            {
+                var only = found[0];
+                ActiveEndpoint = only;
+                if (only.Origin == RuntimeOrigin.PrivateNetwork && only.IsAuthenticated)
+                {
+                    Status = ConnectionStatus.Disconnected;
+                    CurrentScreen = AppScreenState.RemoteSuggested;
+                    NotifyStateChanged();
+                    return;
+                }
+
+                if (!only.IsAuthenticated)
+                {
+                    Status = ConnectionStatus.LoginRequired;
+                    CurrentScreen = AppScreenState.MultipleAssistants;
+                    NotifyStateChanged();
+                    return;
+                }
+
+                // Single local ready assistant
+                Status = ConnectionStatus.Disconnected;
+                CurrentScreen = AppScreenState.MultipleAssistants;
+                NotifyStateChanged();
+                return;
+            }
+
+            // Multiple assistants found (Scenario 6)
+            Status = ConnectionStatus.Disconnected;
+            CurrentScreen = AppScreenState.MultipleAssistants;
+            NotifyStateChanged();
+        }
+
+        public async Task StartLocalAsync(bool forceRebuild = false)
+        {
+            CancelPendingLocalOperation();
+            _localOpCts = new CancellationTokenSource();
+            var ct = _localOpCts.Token;
+            _lastRetryAction = delegate { return StartLocalAsync(forceRebuild); };
+
+            LastHumanError = null;
+            LastTechnicalDetails = null;
+            CurrentScreen = AppScreenState.PreparingLocal;
+            Status = ConnectionStatus.Connecting;
+            NotifyStateChanged();
+
+            var res = await _localEnv.EnsureLocalAssistantReadyAsync(
+                forceRebuild,
+                delegate(LocalEnvProgress progress)
+                {
+                    LastProgress = progress;
+                    var handler = ProgressUpdated;
+                    if (handler != null) handler(progress);
+                },
+                ct).ConfigureAwait(false);
+
+            LastTechnicalDetails = res.TechnicalDetails;
+
+            if (!res.Success)
+            {
+                LastHumanError = res.HumanError;
+                Status = ConnectionStatus.Offline;
+                CurrentScreen = AppScreenState.Error;
+                NotifyStateChanged();
+                return;
+            }
+
+            var health = await _runtimeClient.CheckHealthAsync(_localEnv.LocalBaseUrl, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            if (health == null)
+            {
+                LastHumanError = "O assistente local não respondeu após a preparação. Clique em Tentar novamente.";
+                Status = ConnectionStatus.Offline;
+                CurrentScreen = AppScreenState.Error;
+                NotifyStateChanged();
+                return;
+            }
+
+            var localEndpoint = new AssistantEndpoint
+            {
+                BaseUrl = _localEnv.LocalBaseUrl,
+                DisplayName = "Aukai (Este computador)",
+                Origin = RuntimeOrigin.Local,
+                Health = health
+            };
+
+            await ConnectToEndpointAsync(localEndpoint, ct).ConfigureAwait(false);
+        }
+
+        public void CancelPendingLocalOperation()
+        {
+            if (_localOpCts != null)
+            {
+                try { _localOpCts.Cancel(); } catch { }
+                _localOpCts.Dispose();
+                _localOpCts = null;
+            }
+        }
+
+        public async Task ConnectToManualAddressAsync(string rawAddress, CancellationToken ct = default(CancellationToken))
+        {
+            _lastRetryAction = delegate { return ConnectToManualAddressAsync(rawAddress); };
+            if (string.IsNullOrWhiteSpace(rawAddress))
+            {
+                LastHumanError = "Informe um endereço válido para conectar (por exemplo, http://aukai:47821).";
+                CurrentScreen = AppScreenState.Error;
+                NotifyStateChanged();
+                return;
+            }
+
+            var normalized = rawAddress.Trim();
+            if (!normalized.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                && !normalized.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = "http://" + normalized;
+            }
+            if (!normalized.Substring(normalized.IndexOf("://", StringComparison.Ordinal) + 3).Contains(":"))
+            {
+                normalized = normalized.TrimEnd('/') + ":" + DiscoveryService.DefaultPort;
+            }
+
+            CurrentScreen = AppScreenState.Discovering;
+            Status = ConnectionStatus.Connecting;
+            NotifyStateChanged();
+
+            var health = await _runtimeClient.CheckHealthAsync(normalized, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
+            if (health == null)
+            {
+                LastHumanError = "Nenhum assistente Aukai respondeu em " + normalized + ". Verifique se o dispositivo está ligado e conectado à rede privada.";
+                Status = ConnectionStatus.Offline;
+                CurrentScreen = AppScreenState.Error;
+                NotifyStateChanged();
+                return;
+            }
+
+            var isLocal = normalized.Contains("127.0.0.1") || normalized.Contains("localhost");
+            var endpoint = new AssistantEndpoint
+            {
+                BaseUrl = normalized.TrimEnd('/'),
+                DisplayName = isLocal ? "Aukai (Este computador)" : normalized.Replace("http://", string.Empty).Replace("https://", string.Empty),
+                Origin = isLocal ? RuntimeOrigin.Local : RuntimeOrigin.PrivateNetwork,
+                Health = health
+            };
+
+            await ConnectToEndpointAsync(endpoint, ct).ConfigureAwait(false);
+        }
+
+        public async Task ConnectToEndpointAsync(AssistantEndpoint endpoint, CancellationToken ct = default(CancellationToken))
+        {
+            if (endpoint == null) return;
+
+            ActiveEndpoint = endpoint;
+            _lastRetryAction = delegate { return ConnectToEndpointAsync(endpoint); };
+            var latestHealth = await _runtimeClient.CheckHealthAsync(endpoint.BaseUrl, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
+            if (latestHealth == null)
+            {
+                endpoint.Health = null;
+                Status = ConnectionStatus.Offline;
+                CurrentScreen = AppScreenState.DefaultOffline;
+                NotifyStateChanged();
+                return;
+            }
+
+            endpoint.Health = latestHealth;
+            if (!latestHealth.Authenticated)
+            {
+                ActiveLoginUrl = null;
+                Status = ConnectionStatus.LoginRequired;
+                CurrentScreen = AppScreenState.LoginRequired;
+                NotifyStateChanged();
+                return;
+            }
+
+            try
+            {
+                await OpenAcpSessionAsync(endpoint, ct).ConfigureAwait(false);
+                SaveDefaultEndpoint(endpoint);
+                Status = ConnectionStatus.Online;
+                CurrentScreen = AppScreenState.Chat;
+                NotifyStateChanged();
+            }
+            catch (Exception ex)
+            {
+                LastHumanError = "Não foi possível estabelecer a sessão de conversa: " + ex.Message;
+                LastTechnicalDetails = ex.ToString();
+                Status = ConnectionStatus.Offline;
+                CurrentScreen = AppScreenState.Error;
+                NotifyStateChanged();
+            }
+        }
+
+        public async Task<LoginStartResult> StartGuidedLoginAsync(CancellationToken ct = default(CancellationToken))
+        {
+            if (ActiveEndpoint == null)
+            {
+                return new LoginStartResult { Authenticated = false, Status = "error", Error = "Nenhum assistente selecionado." };
+            }
+
+            LastHumanError = null;
+            var res = await _runtimeClient.StartLoginAsync(ActiveEndpoint.BaseUrl, ct).ConfigureAwait(false);
+            if (res.Authenticated)
+            {
+                await ConnectToEndpointAsync(ActiveEndpoint, ct).ConfigureAwait(false);
+                return res;
+            }
+
+            if (!string.IsNullOrEmpty(res.LoginUrl))
+            {
+                ActiveLoginUrl = res.LoginUrl;
+            }
+            else if (!string.IsNullOrEmpty(res.Error))
+            {
+                LastHumanError = res.Error;
+            }
+            NotifyStateChanged();
+            return res;
+        }
+
+        public async Task<LoginCodeResult> SubmitLoginCodeAsync(string code, CancellationToken ct = default(CancellationToken))
+        {
+            if (ActiveEndpoint == null)
+            {
+                return new LoginCodeResult { Authenticated = false, Status = "error", Error = "Nenhum assistente selecionado." };
+            }
+
+            var res = await _runtimeClient.SubmitLoginCodeAsync(ActiveEndpoint.BaseUrl, code, ct).ConfigureAwait(false);
+            if (res.Authenticated)
+            {
+                ActiveLoginUrl = null;
+                await ConnectToEndpointAsync(ActiveEndpoint, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                LastHumanError = string.IsNullOrEmpty(res.Error) ? "Não foi possível confirmar o login. Tente novamente." : res.Error;
+                NotifyStateChanged();
+            }
+            return res;
+        }
+
+        public async Task CancelLoginAsync(CancellationToken ct = default(CancellationToken))
+        {
+            ActiveLoginUrl = null;
+            if (ActiveEndpoint != null)
+            {
+                await _runtimeClient.CancelLoginAsync(ActiveEndpoint.BaseUrl, ct).ConfigureAwait(false);
+            }
+            NotifyStateChanged();
+        }
+
+        public async Task<string> SendChatMessageAsync(string text, CancellationToken ct = default(CancellationToken))
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            if (_activeSession == null || !_activeSession.IsConnected)
+            {
+                throw new InvalidOperationException("O assistente não está conectado no momento.");
+            }
+
+            Messages.Add(new ChatMessage("user", text.Trim()));
+            NotifyStateChanged();
+
+            var reply = await _activeSession.SendPromptAsync(text.Trim(), ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(reply))
+            {
+                Messages.Add(new ChatMessage("assistant", reply));
+            }
+            NotifyStateChanged();
+            return reply;
+        }
+
+        public async Task RestartSessionAsync(CancellationToken ct = default(CancellationToken))
+        {
+            if (ActiveEndpoint == null) return;
+            await CloseActiveSessionAsync().ConfigureAwait(false);
+            Messages.Clear();
+            await ConnectToEndpointAsync(ActiveEndpoint, ct).ConfigureAwait(false);
+        }
+
+        public async Task UpdateAssistantAsync()
+        {
+            await CloseActiveSessionAsync().ConfigureAwait(false);
+            if (ActiveEndpoint != null && ActiveEndpoint.Origin == RuntimeOrigin.PrivateNetwork)
+            {
+                // Remote runtime: re-verify health and reconnect cleanly
+                await ConnectToEndpointAsync(ActiveEndpoint).ConfigureAwait(false);
+                return;
+            }
+            await StartLocalAsync(true).ConfigureAwait(false);
+        }
+
+        public async Task RetryLastActionAsync()
+        {
+            if (_lastRetryAction != null)
+            {
+                await _lastRetryAction().ConfigureAwait(false);
+                return;
+            }
+            await StartupAsync().ConfigureAwait(false);
+        }
+
+        public async Task ShutdownAsync()
+        {
+            CancelPendingLocalOperation();
+            await CloseActiveSessionAsync().ConfigureAwait(false);
+            Status = ConnectionStatus.Disconnected;
+        }
+
+        private async Task OpenAcpSessionAsync(AssistantEndpoint endpoint, CancellationToken ct)
+        {
+            await CloseActiveSessionAsync().ConfigureAwait(false);
+            var session = _acpFactory();
+            session.TextDeltaReceived += delegate(string chunk)
+            {
+                var handler = AssistantChunkReceived;
+                if (handler != null) handler(chunk);
+            };
+            session.Disconnected += delegate
+            {
+                if (_activeSession == session && CurrentScreen == AppScreenState.Chat)
+                {
+                    Status = ConnectionStatus.Offline;
+                    NotifyStateChanged();
+                }
+            };
+            await session.ConnectAndInitializeAsync(endpoint.BuildWebSocketUri(), ct).ConfigureAwait(false);
+            _activeSession = session;
+        }
+
+        private async Task CloseActiveSessionAsync()
+        {
+            if (_activeSession != null)
+            {
+                var session = _activeSession;
+                _activeSession = null;
+                await session.CloseAsync().ConfigureAwait(false);
+                session.Dispose();
+            }
+        }
+
+        private void SaveDefaultEndpoint(AssistantEndpoint endpoint)
+        {
+            _prefsStore.Save(new AppPreferences
+            {
+                DefaultBaseUrl = endpoint.BaseUrl,
+                DefaultDisplayName = endpoint.DisplayName,
+                DefaultOrigin = endpoint.Origin.ToString()
+            });
+        }
+    }
+}
