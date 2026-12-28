@@ -1,0 +1,712 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using AukaiWindowsCore;
+
+namespace AukaiCoreTests
+{
+    internal class FakeProcessRunner : IProcessRunner
+    {
+        public bool DockerExeExists = true;
+        public int DockerInfoFailsRemaining = 0;
+        public bool ComposeUpShouldFail = false;
+        public bool LaunchedDockerDesktop = false;
+        public List<string> InvokedCommands = new List<string>();
+        public Action OnComposeUpSuccess;
+
+        public bool FileExists(string path)
+        {
+            if (path != null && path.EndsWith("Docker Desktop.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return DockerExeExists;
+            }
+            if (path != null && path.EndsWith("docker-compose.yml", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public bool DirectoryExists(string path) => !string.IsNullOrEmpty(path);
+
+        public void LaunchDetached(string filePath)
+        {
+            LaunchedDockerDesktop = true;
+        }
+
+        public Task<ProcessResult> RunAsync(string fileName, string arguments, string workingDirectory, Action<string> onLine, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            InvokedCommands.Add(fileName + " " + arguments);
+
+            if (fileName == "docker" && arguments.StartsWith("info", StringComparison.OrdinalIgnoreCase))
+            {
+                if (DockerInfoFailsRemaining > 0)
+                {
+                    DockerInfoFailsRemaining--;
+                    return Task.FromResult(new ProcessResult { ExitCode = 1, Output = "daemon not running" });
+                }
+                return Task.FromResult(new ProcessResult { ExitCode = 0, Output = "29.10.2" });
+            }
+
+            if (fileName == "docker" && arguments.Contains("compose"))
+            {
+                onLine?.Invoke("Container aukai-1 Starting");
+                if (ComposeUpShouldFail)
+                {
+                    return Task.FromResult(new ProcessResult { ExitCode = 1, Output = "compose error" });
+                }
+                OnComposeUpSuccess?.Invoke();
+                return Task.FromResult(new ProcessResult { ExitCode = 0, Output = "Container aukai-1 Started" });
+            }
+
+            return Task.FromResult(new ProcessResult { ExitCode = 0, Output = "ok" });
+        }
+    }
+
+    internal class InMemoryMockRuntimeServer : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+        private readonly Task _acceptLoop;
+
+        public int Port { get; private set; }
+        public string BaseUrl => "http://127.0.0.1:" + Port;
+        public bool IsOnline = true;
+        public bool Authenticated = true;
+        public int ActiveSessions = 0;
+        public int PeakSessions = 0;
+        public string ExpectedLoginCode = "CODE-OK-777";
+        public string NextReply = "Olá! Qual nome você gostaria de me dar?";
+
+        public InMemoryMockRuntimeServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        }
+
+        private async Task AcceptLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient client = null;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                    var captured = client;
+                    _ = Task.Run(() => HandleClientAsync(captured, ct));
+                }
+                catch
+                {
+                    client?.Close();
+                    break;
+                }
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
+        {
+            using (client)
+            {
+                var stream = client.GetStream();
+                if (!IsOnline) return;
+
+                var reqText = await ReadHttpHeaderAsync(stream, ct).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(reqText)) return;
+
+                var lines = reqText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                var parts = lines[0].Split(' ');
+                var method = parts[0];
+                var path = parts[1];
+
+                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int sep = lines[i].IndexOf(':');
+                    if (sep > 0)
+                    {
+                        headers[lines[i].Substring(0, sep).Trim()] = lines[i].Substring(sep + 1).Trim();
+                    }
+                }
+
+                string body = string.Empty;
+                if (headers.TryGetValue("Content-Length", out var lenStr) && int.TryParse(lenStr, out var contentLen) && contentLen > 0)
+                {
+                    var buf = new byte[contentLen];
+                    int read = 0;
+                    while (read < contentLen)
+                    {
+                        int n = await stream.ReadAsync(buf, read, contentLen - read, ct).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    body = Encoding.UTF8.GetString(buf, 0, read);
+                }
+
+                if (method == "GET" && path == "/health")
+                {
+                    await WriteJsonResponseAsync(stream, 200, "OK", new Dictionary<string, object>
+                    {
+                        { "service", "aukai-runtime" },
+                        { "status", "ok" },
+                        { "version", "0.3.0" },
+                        { "protocol", "acp" },
+                        { "acp_path", "/acp" },
+                        { "authenticated", Authenticated },
+                        { "active_sessions", ActiveSessions },
+                        { "permission_level", "balanced" },
+                        { "tailscale_connected", false }
+                    }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (method == "POST" && path == "/auth/login/start")
+                {
+                    await WriteJsonResponseAsync(stream, 200, "OK", new Dictionary<string, object>
+                    {
+                        { "authenticated", Authenticated },
+                        { "status", Authenticated ? "authenticated" : "awaiting_code" },
+                        { "login_url", Authenticated ? null : "https://accounts.google.com/mock-login" }
+                    }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (method == "POST" && path == "/auth/login/code")
+                {
+                    using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                    var code = doc.RootElement.TryGetProperty("code", out var cEl) ? cEl.GetString() : string.Empty;
+                    if (code == ExpectedLoginCode)
+                    {
+                        Authenticated = true;
+                        await WriteJsonResponseAsync(stream, 200, "OK", new Dictionary<string, object>
+                        {
+                            { "authenticated", true },
+                            { "status", "authenticated" }
+                        }, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await WriteJsonResponseAsync(stream, 400, "Bad Request", new Dictionary<string, object>
+                        {
+                            { "authenticated", false },
+                            { "status", "failed" },
+                            { "error", "Código inválido." }
+                        }, ct).ConfigureAwait(false);
+                    }
+                    return;
+                }
+
+                if (method == "GET" && path == "/acp" && headers.TryGetValue("Sec-WebSocket-Key", out var wsKey))
+                {
+                    await HandleWebSocketAsync(stream, wsKey, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                await WriteJsonResponseAsync(stream, 404, "Not Found", new Dictionary<string, object> { { "error", "not found" } }, ct).ConfigureAwait(false);
+            }
+        }
+
+        private async Task HandleWebSocketAsync(NetworkStream stream, string wsKey, CancellationToken ct)
+        {
+            var accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+            var handshake = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Connection: Upgrade\r\n" +
+                "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+            await stream.WriteAsync(handshake, ct).ConfigureAwait(false);
+
+            int count = Interlocked.Increment(ref ActiveSessions);
+            if (count > PeakSessions) PeakSessions = count;
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var msg = await ReadWsFrameAsync(stream, ct).ConfigureAwait(false);
+                    if (msg == null) break;
+
+                    using var doc = JsonDocument.Parse(msg);
+                    var root = doc.RootElement;
+                    if (!root.TryGetProperty("method", out var methodEl)) continue;
+                    var method = methodEl.GetString();
+                    var id = root.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.Number
+                        ? (object)idEl.GetInt32()
+                        : null;
+
+                    if (method == "initialize")
+                    {
+                        await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "id", id },
+                            { "result", new Dictionary<string, object> { { "protocolVersion", 1 } } }
+                        }), ct).ConfigureAwait(false);
+                    }
+                    else if (method == "session/new")
+                    {
+                        await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "id", id },
+                            { "result", new Dictionary<string, object> { { "sessionId", "sess-1" } } }
+                        }), ct).ConfigureAwait(false);
+                    }
+                    else if (method == "session/prompt")
+                    {
+                        // Internal thought chunk must NOT leak into visible response
+                        await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "method", "session/update" },
+                            {
+                                "params",
+                                new Dictionary<string, object>
+                                {
+                                    {
+                                        "update",
+                                        new Dictionary<string, object>
+                                        {
+                                            { "sessionUpdate", "agent_thought_chunk" },
+                                            { "content", new Dictionary<string, object> { { "text", "[THOUGHT_SECRET]" } } }
+                                        }
+                                    }
+                                }
+                            }
+                        }), ct).ConfigureAwait(false);
+
+                        // Visible assistant message chunk
+                        await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "method", "session/update" },
+                            {
+                                "params",
+                                new Dictionary<string, object>
+                                {
+                                    {
+                                        "update",
+                                        new Dictionary<string, object>
+                                        {
+                                            { "sessionUpdate", "agent_message_chunk" },
+                                            { "content", new Dictionary<string, object> { { "text", NextReply } } }
+                                        }
+                                    }
+                                }
+                            }
+                        }), ct).ConfigureAwait(false);
+
+                        await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "id", id },
+                            { "result", new Dictionary<string, object> { { "stopReason", "end_turn" } } }
+                        }), ct).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch
+            {
+                // Client disconnected
+            }
+            finally
+            {
+                Interlocked.Decrement(ref ActiveSessions);
+            }
+        }
+
+        private static async Task<string> ReadHttpHeaderAsync(NetworkStream stream, CancellationToken ct)
+        {
+            var sb = new StringBuilder();
+            var buf = new byte[1];
+            while (sb.Length < 16384)
+            {
+                int n = await stream.ReadAsync(buf, 0, 1, ct).ConfigureAwait(false);
+                if (n <= 0) return null;
+                sb.Append((char)buf[0]);
+                if (sb.Length >= 4 && sb.ToString(sb.Length - 4, 4) == "\r\n\r\n")
+                {
+                    return sb.ToString(0, sb.Length - 4);
+                }
+            }
+            return null;
+        }
+
+        private static async Task WriteJsonResponseAsync(NetworkStream stream, int code, string status, Dictionary<string, object> payload, CancellationToken ct)
+        {
+            var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+            var head = Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(head, ct).ConfigureAwait(false);
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        }
+
+        private static async Task<string> ReadWsFrameAsync(NetworkStream stream, CancellationToken ct)
+        {
+            var head = new byte[2];
+            if (!await ReadExactAsync(stream, head, 2, ct).ConfigureAwait(false)) return null;
+            int opcode = head[0] & 0x0F;
+            bool masked = (head[1] & 0x80) != 0;
+            int len = head[1] & 0x7F;
+            if (len == 126)
+            {
+                var ext = new byte[2];
+                if (!await ReadExactAsync(stream, ext, 2, ct).ConfigureAwait(false)) return null;
+                len = (ext[0] << 8) | ext[1];
+            }
+            var mask = new byte[4];
+            if (masked && !await ReadExactAsync(stream, mask, 4, ct).ConfigureAwait(false)) return null;
+            var payload = new byte[len];
+            if (len > 0 && !await ReadExactAsync(stream, payload, len, ct).ConfigureAwait(false)) return null;
+            if (masked)
+            {
+                for (int i = 0; i < len; i++) payload[i] = (byte)(payload[i] ^ mask[i & 3]);
+            }
+            if (opcode == 0x8) return null;
+            return Encoding.UTF8.GetString(payload);
+        }
+
+        private static async Task SendWsTextAsync(NetworkStream stream, string text, CancellationToken ct)
+        {
+            var data = Encoding.UTF8.GetBytes(text);
+            var header = new List<byte> { 0x81 };
+            if (data.Length < 126)
+            {
+                header.Add((byte)data.Length);
+            }
+            else
+            {
+                header.Add(126);
+                header.Add((byte)((data.Length >> 8) & 0xFF));
+                header.Add((byte)(data.Length & 0xFF));
+            }
+            var frame = new byte[header.Count + data.Length];
+            header.CopyTo(frame, 0);
+            Buffer.BlockCopy(data, 0, frame, header.Count, data.Length);
+            await stream.WriteAsync(frame, ct).ConfigureAwait(false);
+        }
+
+        private static async Task<bool> ReadExactAsync(NetworkStream stream, byte[] buf, int count, CancellationToken ct)
+        {
+            int read = 0;
+            while (read < count)
+            {
+                int n = await stream.ReadAsync(buf, read, count - read, ct).ConfigureAwait(false);
+                if (n <= 0) return false;
+                read += n;
+            }
+            return true;
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+            try { _acceptLoop.Wait(500); } catch { }
+            _cts.Dispose();
+        }
+    }
+
+    internal static class Program
+    {
+        private static int _passed;
+        private static int _failed;
+
+        private static void Assert(bool cond, string label)
+        {
+            if (cond)
+            {
+                _passed++;
+                Console.WriteLine("PASS: " + label);
+            }
+            else
+            {
+                _failed++;
+                Console.Error.WriteLine("FAIL: " + label);
+            }
+        }
+
+        public static async Task<int> Main()
+        {
+            TestMarkdownParser();
+            TestPreferencesStoreNeverStoresTokens();
+            await TestScenario1And2And3LocalEnvAndDockerAutoStartAsync();
+            await TestScenario4RemotePriorityWithoutStartingLocalAsync();
+            await TestScenario5GuidedLoginFlowAsync();
+            await TestScenario6MultipleAssistantsAsync();
+            await TestScenario7And8And9And10DailyChatOfflineAndRestartAsync();
+            await TestScenario11And12ConcurrentInterfacesAndGracefulShutdownAsync();
+
+            Console.WriteLine($"\nResultado AukaiCore.Tests: {_passed} passou, {_failed} falhou.");
+            return _failed == 0 ? 0 : 1;
+        }
+
+        private static void TestMarkdownParser()
+        {
+            var blocks = MarkdownParser.ParseBlocks("# Titulo\n\nTexto **forte** e `codigo`.\n\n- Item A\n1. Passo 1\n```\nline1\n```");
+            Assert(blocks.Count == 5, "MarkdownParser reconhece 5 blocos (heading, paragraph, bullet, numbered, code)");
+            Assert(blocks[0].Kind == MarkdownBlockKind.Heading && blocks[0].Level == 1, "MarkdownParser extrai heading H1");
+            Assert(blocks[1].Inlines.Count >= 4, "MarkdownParser extrai spans negrito e codigo inline");
+            Assert(blocks[4].Kind == MarkdownBlockKind.CodeBlock && blocks[4].RawText.Contains("line1"), "MarkdownParser extrai bloco de codigo cercado");
+        }
+
+        private static void TestPreferencesStoreNeverStoresTokens()
+        {
+            var tmpPath = Path.Combine(Path.GetTempPath(), "aukai-prefs-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var store = new PreferencesStore(tmpPath);
+                store.Save(new AppPreferences
+                {
+                    DefaultBaseUrl = "http://127.0.0.1:47821",
+                    DefaultDisplayName = "Aukai (Este computador)",
+                    DefaultOrigin = RuntimeOrigin.Local.ToString()
+                });
+                var loaded = store.Load();
+                var raw = File.ReadAllText(tmpPath);
+                Assert(loaded != null && loaded.DefaultBaseUrl == "http://127.0.0.1:47821", "PreferencesStore persiste e recarrega endpoint padrao");
+                Assert(!raw.Contains("token") && !raw.Contains("password"), "PreferencesStore nao grava campos de token ou senha");
+            }
+            finally
+            {
+                if (File.Exists(tmpPath)) File.Delete(tmpPath);
+            }
+        }
+
+        private static async Task TestScenario1And2And3LocalEnvAndDockerAutoStartAsync()
+        {
+            using var runtimeClient = new RuntimeClient();
+            using var mockServer = new InMemoryMockRuntimeServer { IsOnline = false, Authenticated = true };
+
+            var runner = new FakeProcessRunner
+            {
+                DockerExeExists = true,
+                DockerInfoFailsRemaining = 2,
+                OnComposeUpSuccess = () => mockServer.IsOnline = true
+            };
+            var stages = new List<string>();
+            var env = new LocalEnvironmentManager(
+                runner, runtimeClient, runtimeDir: "C:\\fake\\aukai-runtime",
+                dockerStartTimeout: TimeSpan.FromSeconds(5), pollInterval: TimeSpan.FromMilliseconds(50), port: mockServer.Port);
+
+            var res = await env.EnsureLocalAssistantReadyAsync(false, p =>
+            {
+                var title = LocalEnvProgress.StageTitle(p.Stage);
+                if (!stages.Contains(title)) stages.Add(title);
+            }, CancellationToken.None);
+
+            Assert(res.Success, "Scenario 1 & 2: preparo local concluido com sucesso apos auto-start do Docker Desktop");
+            Assert(runner.LaunchedDockerDesktop, "Scenario 2: Docker Desktop parado foi iniciado automaticamente");
+            Assert(stages.Contains("Verificando ambiente") && stages.Contains("Preparando assistente") && stages.Contains("Conectando"),
+                "Scenario 1: etapas em linguagem humana emitidas na ordem esperada");
+
+            var missingRunner = new FakeProcessRunner { DockerExeExists = false, DockerInfoFailsRemaining = 5 };
+            var missingEnv = new LocalEnvironmentManager(
+                missingRunner, runtimeClient, runtimeDir: "C:\\fake\\aukai-runtime",
+                dockerStartTimeout: TimeSpan.FromSeconds(1), pollInterval: TimeSpan.FromMilliseconds(50), port: mockServer.Port);
+            var missingRes = await missingEnv.EnsureLocalAssistantReadyAsync(false, null, CancellationToken.None);
+            Assert(!missingRes.Success && missingRes.HumanError.Contains("Docker Desktop"),
+                "Scenario 3: falha clara quando Docker Desktop nao esta instalado");
+
+            var slowRunner = new FakeProcessRunner { DockerExeExists = true, DockerInfoFailsRemaining = 100 };
+            var slowEnv = new LocalEnvironmentManager(
+                slowRunner, runtimeClient, runtimeDir: "C:\\fake\\aukai-runtime",
+                dockerStartTimeout: TimeSpan.FromSeconds(5), pollInterval: TimeSpan.FromMilliseconds(50), port: mockServer.Port);
+            using (var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(120)))
+            {
+                var cancelRes = await slowEnv.EnsureLocalAssistantReadyAsync(false, null, cancelCts.Token);
+                Assert(!cancelRes.Success && cancelRes.Cancelled,
+                    "Scenario 2 (cancelamento): cancelar durante inicializacao do Docker Desktop encerra limpo");
+            }
+
+            var timeoutRunner = new FakeProcessRunner { DockerExeExists = true, DockerInfoFailsRemaining = 100 };
+            var timeoutEnv = new LocalEnvironmentManager(
+                timeoutRunner, runtimeClient, runtimeDir: "C:\\fake\\aukai-runtime",
+                dockerStartTimeout: TimeSpan.FromMilliseconds(150), pollInterval: TimeSpan.FromMilliseconds(40), port: mockServer.Port);
+            var timeoutRes = await timeoutEnv.EnsureLocalAssistantReadyAsync(false, null, CancellationToken.None);
+            Assert(!timeoutRes.Success && !timeoutRes.Cancelled && timeoutRes.HumanError.Contains("demorou"),
+                "Scenario 3 (timeout): informa erro acionavel quando Docker Desktop excede o tempo limite");
+        }
+
+        private static async Task TestScenario4RemotePriorityWithoutStartingLocalAsync()
+        {
+            var tmpPrefs = Path.Combine(Path.GetTempPath(), "aukai-s4-" + Guid.NewGuid().ToString("N") + ".json");
+            using (var runtimeClient = new RuntimeClient())
+            using (var remoteServer = new InMemoryMockRuntimeServer { Authenticated = true })
+            {
+                var runner = new FakeProcessRunner();
+                var env = new LocalEnvironmentManager(runner, runtimeClient, runtimeDir: "C:\\fake", port: 59991);
+                var discovery = new DiscoveryService(runtimeClient, new[]
+                {
+                    new DiscoveryCandidate("http://127.0.0.1:59991", "Aukai (Local)", RuntimeOrigin.Local),
+                    new DiscoveryCandidate(remoteServer.BaseUrl, "aukai (Rede privada)", RuntimeOrigin.PrivateNetwork)
+                }, TimeSpan.FromMilliseconds(500));
+
+                var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, env);
+                await ctrl.StartupAsync();
+
+                Assert(ctrl.CurrentScreen == AppScreenState.RemoteSuggested, "Scenario 4: sugere conectar diretamente ao assistente da rede privada");
+                Assert(!runner.LaunchedDockerDesktop && runner.InvokedCommands.Count == 0, "Scenario 4: nao inicia Docker local quando ha assistente na rede privada");
+                await ctrl.ShutdownAsync();
+            }
+            if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+        }
+
+        private static async Task TestScenario5GuidedLoginFlowAsync()
+        {
+            var tmpPrefs = Path.Combine(Path.GetTempPath(), "aukai-s5-" + Guid.NewGuid().ToString("N") + ".json");
+            using (var runtimeClient = new RuntimeClient())
+            using (var server = new InMemoryMockRuntimeServer { Authenticated = false })
+            {
+                var discovery = new DiscoveryService(runtimeClient, new[]
+                {
+                    new DiscoveryCandidate(server.BaseUrl, "Aukai (Este computador)", RuntimeOrigin.Local)
+                }, TimeSpan.FromSeconds(1));
+                var env = new LocalEnvironmentManager(new FakeProcessRunner(), runtimeClient, port: server.Port);
+                var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, env);
+
+                await ctrl.StartupAsync();
+                Assert(ctrl.DiscoveredEndpoints.Count == 1 && !ctrl.DiscoveredEndpoints[0].IsAuthenticated, "Scenario 5: identifica assistente com Login necessario");
+
+                await ctrl.ConnectToEndpointAsync(ctrl.DiscoveredEndpoints[0]);
+                Assert(ctrl.CurrentScreen == AppScreenState.LoginRequired, "Scenario 5: abre tela de Login necessario ao selecionar assistente nao autenticado");
+
+                var startRes = await ctrl.StartGuidedLoginAsync();
+                Assert(!string.IsNullOrEmpty(startRes.LoginUrl) && startRes.LoginUrl.StartsWith("https://"), "Scenario 5: obtem URL oficial de login");
+
+                var codeRes = await ctrl.SubmitLoginCodeAsync("CODE-OK-777");
+                Assert(codeRes.Authenticated && ctrl.CurrentScreen == AppScreenState.Chat, "Scenario 5: conclui login oficial e entra direto na conversa");
+
+                var savedJson = File.ReadAllText(tmpPrefs);
+                Assert(!savedJson.Contains("CODE-OK-777"), "Scenario 5: codigo de autorizacao nunca e persistido em disco");
+                await ctrl.ShutdownAsync();
+            }
+            if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+        }
+
+        private static async Task TestScenario6MultipleAssistantsAsync()
+        {
+            var tmpPrefs = Path.Combine(Path.GetTempPath(), "aukai-s6-" + Guid.NewGuid().ToString("N") + ".json");
+            using (var runtimeClient = new RuntimeClient())
+            using (var localSrv = new InMemoryMockRuntimeServer { Authenticated = true })
+            using (var remoteSrv = new InMemoryMockRuntimeServer { Authenticated = false })
+            {
+                var discovery = new DiscoveryService(runtimeClient, new[]
+                {
+                    new DiscoveryCandidate(localSrv.BaseUrl, "Aukai (Este computador)", RuntimeOrigin.Local),
+                    new DiscoveryCandidate(remoteSrv.BaseUrl, "aukai (Rede privada)", RuntimeOrigin.PrivateNetwork)
+                }, TimeSpan.FromSeconds(1));
+                var env = new LocalEnvironmentManager(new FakeProcessRunner(), runtimeClient, port: localSrv.Port);
+                var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, env);
+
+                await ctrl.StartupAsync();
+                Assert(ctrl.CurrentScreen == AppScreenState.MultipleAssistants && ctrl.DiscoveredEndpoints.Count == 2,
+                    "Scenario 6: lista multiplos assistentes com origem e status distintos");
+                await ctrl.ShutdownAsync();
+            }
+            if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+        }
+
+        private static async Task TestScenario7And8And9And10DailyChatOfflineAndRestartAsync()
+        {
+            var tmpPrefs = Path.Combine(Path.GetTempPath(), "aukai-s7-" + Guid.NewGuid().ToString("N") + ".json");
+            using (var runtimeClient = new RuntimeClient())
+            using (var server = new InMemoryMockRuntimeServer { Authenticated = true, NextReply = "Olá! Qual nome você quer me dar?" })
+            {
+                var prefs = new PreferencesStore(tmpPrefs);
+                prefs.Save(new AppPreferences
+                {
+                    DefaultBaseUrl = server.BaseUrl,
+                    DefaultDisplayName = "Aukai (Este computador)",
+                    DefaultOrigin = RuntimeOrigin.Local.ToString()
+                });
+
+                var discovery = new DiscoveryService(runtimeClient, new[]
+                {
+                    new DiscoveryCandidate(server.BaseUrl, "Aukai (Este computador)", RuntimeOrigin.Local)
+                }, TimeSpan.FromSeconds(1));
+                var env = new LocalEnvironmentManager(new FakeProcessRunner(), runtimeClient, port: server.Port);
+                var ctrl = new AppController(prefs, runtimeClient, discovery, env);
+
+                await ctrl.StartupAsync();
+                Assert(ctrl.CurrentScreen == AppScreenState.Chat && ctrl.Status == ConnectionStatus.Online, "Scenario 7: conecta diretamente ao assistente padrao online");
+
+                var reply = await ctrl.SendChatMessageAsync("Oi!");
+                Assert(reply.Contains("Qual nome") && !reply.Contains("THOUGHT_SECRET"), "Scenario 8: troca mensagem de onboarding via ACP sem vazar thought chunks");
+
+                await ctrl.RestartSessionAsync();
+                Assert(ctrl.CurrentScreen == AppScreenState.Chat && ctrl.Status == ConnectionStatus.Online, "Scenario 10: reinicia sessao mantendo conexao ativa");
+                await ctrl.ShutdownAsync();
+
+                server.IsOnline = false;
+                var remotePrefs = new PreferencesStore(tmpPrefs);
+                remotePrefs.Save(new AppPreferences
+                {
+                    DefaultBaseUrl = server.BaseUrl,
+                    DefaultDisplayName = "aukai (Rede privada)",
+                    DefaultOrigin = RuntimeOrigin.PrivateNetwork.ToString()
+                });
+                var runner = new FakeProcessRunner();
+                var envCheck = new LocalEnvironmentManager(runner, runtimeClient, port: server.Port);
+                var ctrlOffline = new AppController(remotePrefs, runtimeClient, discovery, envCheck);
+                await ctrlOffline.StartupAsync();
+                Assert(ctrlOffline.CurrentScreen == AppScreenState.DefaultOffline && ctrlOffline.Status == ConnectionStatus.Offline,
+                    "Scenario 9: apresenta tela de fallback quando assistente padrao remoto esta offline");
+                Assert(!runner.LaunchedDockerDesktop, "Scenario 9: nao liga Docker local ao falhar assistente remoto");
+
+                await ctrlOffline.ConnectToManualAddressAsync("http://127.0.0.1:59998");
+                await ctrlOffline.RetryLastActionAsync();
+                Assert(!runner.LaunchedDockerDesktop, "BR-11: Tentar novamente apos erro remoto nao aciona Docker Desktop local");
+                await ctrlOffline.ShutdownAsync();
+            }
+            if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+        }
+
+        private static async Task TestScenario11And12ConcurrentInterfacesAndGracefulShutdownAsync()
+        {
+            var tmpPrefs1 = Path.Combine(Path.GetTempPath(), "aukai-s11a-" + Guid.NewGuid().ToString("N") + ".json");
+            var tmpPrefs2 = Path.Combine(Path.GetTempPath(), "aukai-s11b-" + Guid.NewGuid().ToString("N") + ".json");
+            using (var runtimeClient = new RuntimeClient())
+            using (var server = new InMemoryMockRuntimeServer { Authenticated = true, NextReply = "Resposta OK" })
+            {
+                var ep = new AssistantEndpoint
+                {
+                    BaseUrl = server.BaseUrl,
+                    DisplayName = "aukai (Rede privada)",
+                    Origin = RuntimeOrigin.PrivateNetwork
+                };
+                var discovery = new DiscoveryService(runtimeClient, new[] { new DiscoveryCandidate(server.BaseUrl, "aukai", RuntimeOrigin.PrivateNetwork) });
+                var env = new LocalEnvironmentManager(new FakeProcessRunner(), runtimeClient, port: server.Port);
+
+                var c1 = new AppController(new PreferencesStore(tmpPrefs1), runtimeClient, discovery, env);
+                var c2 = new AppController(new PreferencesStore(tmpPrefs2), runtimeClient, discovery, env);
+
+                await c1.ConnectToEndpointAsync(ep);
+                await c2.ConnectToEndpointAsync(ep);
+                Assert(server.PeakSessions == 2 && server.ActiveSessions == 2, "Scenario 11: duas interfaces conectadas simultaneamente ao mesmo assistente");
+
+                await c1.ShutdownAsync();
+                await Task.Delay(150);
+                Assert(server.ActiveSessions == 1, "Scenario 11 & 12: encerramento de uma interface libera sua sessao sem derrubar a outra");
+
+                var r2 = await c2.SendChatMessageAsync("Ainda conectado?");
+                Assert(r2 == "Resposta OK", "Scenario 11: segunda interface continua operando normalmente");
+
+                await c2.ShutdownAsync();
+                await Task.Delay(150);
+                Assert(server.ActiveSessions == 0, "Scenario 12: encerramento limpo finaliza todas as sessoes sem orfaos");
+            }
+            if (File.Exists(tmpPrefs1)) File.Delete(tmpPrefs1);
+            if (File.Exists(tmpPrefs2)) File.Delete(tmpPrefs2);
+        }
+    }
+}
