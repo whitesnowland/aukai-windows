@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="AukaiWindowsApp.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="AukaiFallbackBg" Color="#1C1E24" />
+                    <SolidColorBrush x:Key="AukaiCardBg" Color="#B8252932" />
+                    <SolidColorBrush x:Key="AukaiCardBorder" Color="#26FFFFFF" />
+                    <SolidColorBrush x:Key="AukaiUserBubbleBg" Color="#D8191C22" />
+                    <SolidColorBrush x:Key="AukaiUserBubbleBorder" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="AukaiInputBg" Color="#CC282C35" />
+                    <SolidColorBrush x:Key="AukaiInputBorder" Color="#33FFFFFF" />
+                    <SolidColorBrush x:Key="AukaiPillBg" Color="#F8FAFC" />
+                    <SolidColorBrush x:Key="AukaiPillFg" Color="#111318" />
+                    <SolidColorBrush x:Key="AukaiPillBorder" Color="#22000000" />
+                    <SolidColorBrush x:Key="AukaiAvatarBorder" Color="#2AFFFFFF" />
+                    <SolidColorBrush x:Key="AukaiMutedText" Color="#9CA3AF" />
+                    <SolidColorBrush x:Key="AukaiPrimaryText" Color="#F1F5F9" />
+                    <SolidColorBrush x:Key="AukaiCodeBg" Color="#CC14171D" />
+                    <SolidColorBrush x:Key="AukaiCodeBorder" Color="#28FFFFFF" />
+                    <SolidColorBrush x:Key="AukaiInlineCodeFg" Color="#93C5FD" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="AukaiFallbackBg" Color="#F3F6FA" />
+                    <SolidColorBrush x:Key="AukaiCardBg" Color="#E6FFFFFF" />
+                    <SolidColorBrush x:Key="AukaiCardBorder" Color="#18000000" />
+                    <SolidColorBrush x:Key="AukaiUserBubbleBg" Color="#E2ECF8" />
+                    <SolidColorBrush x:Key="AukaiUserBubbleBorder" Color="#C8DAEE" />
+                    <SolidColorBrush x:Key="AukaiInputBg" Color="#EBFFFFFF" />
+                    <SolidColorBrush x:Key="AukaiInputBorder" Color="#22000000" />
+                    <SolidColorBrush x:Key="AukaiPillBg" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="AukaiPillFg" Color="#111318" />
+                    <SolidColorBrush x:Key="AukaiPillBorder" Color="#1F000000" />
+                    <SolidColorBrush x:Key="AukaiAvatarBorder" Color="#22000000" />
+                    <SolidColorBrush x:Key="AukaiMutedText" Color="#64748B" />
+                    <SolidColorBrush x:Key="AukaiPrimaryText" Color="#111827" />
+                    <SolidColorBrush x:Key="AukaiCodeBg" Color="#F4F6F9" />
+                    <SolidColorBrush x:Key="AukaiCodeBorder" Color="#1A000000" />
+                    <SolidColorBrush x:Key="AukaiInlineCodeFg" Color="#1D4ED8" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

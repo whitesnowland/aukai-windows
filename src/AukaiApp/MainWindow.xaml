@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="AukaiWindowsApp.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Aukai">
+
+    <Grid x:Name="RootGrid" Background="{ThemeResource AukaiFallbackBg}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Seamless borderless titlebar + centered circular a_ avatar & Aukai_ pill -->
+        <Grid x:Name="AppTitleBarDragArea" Grid.Row="0" Background="Transparent" Padding="0,24,0,10">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="0">
+                <!-- Circular avatar (68x68): switches between aukai_black (Dark) and aukai_white (Light) -->
+                <Grid Width="68" Height="68" HorizontalAlignment="Center">
+                    <Ellipse Width="68" Height="68" Stroke="{ThemeResource AukaiAvatarBorder}" StrokeThickness="1">
+                        <Ellipse.Fill>
+                            <ImageBrush x:Name="AvatarImageBrush" Stretch="UniformToFill" />
+                        </Ellipse.Fill>
+                    </Ellipse>
+                </Grid>
+
+                <!-- Overlapping Aukai_ pill badge -->
+                <Border x:Name="AukaiPillBorder"
+                        Margin="0,-12,0,0"
+                        Padding="14,3,14,4"
+                        CornerRadius="12"
+                        Background="{ThemeResource AukaiPillBg}"
+                        BorderBrush="{ThemeResource AukaiPillBorder}"
+                        BorderThickness="1"
+                        HorizontalAlignment="Center">
+                    <TextBlock Text="Aukai_"
+                               FontFamily="Cascadia Code, Consolas"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource AukaiPillFg}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center" />
+                </Border>
+            </StackPanel>
+        </Grid>
+
+        <!-- Dynamic screen body -->
+        <ContentPresenter x:Name="BodyHost" Grid.Row="1" />
+    </Grid>
+</Window>
