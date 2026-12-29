@@ -4,7 +4,9 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 
 ---
 
-## Principais Capacidades (`v0.3.2`)
+## Principais Capacidades (`v0.4.0`)
+
+- **Conversa única contínua e reconexão automática (`continuous-assistant-session`):** após a primeira conexão no onboarding, lembra a escolha em `%LOCALAPPDATA%\Aukai\config.json` (sem tokens/credenciais), pula o onboarding nas aberturas seguintes e retoma silenciosamente a última conversa do runtime via `session/list` + `session/load`, exibindo inicialmente as **10 últimas mensagens** e carregando **mais 10** a cada scroll até o topo.
 
 - **Onboarding desktop passo a passo (`desktop-onboarding`):** ao abrir, verifica se já há container local rodando sem conectar automaticamente e exibe as opções **Conectar ao assistente local**, **Procurar na rede (Em breve)** e **Configurar um novo assistente**.
 - **Configuração guiada de nova máquina Windows:** verifica **1. WSL** → **2. Docker Desktop** (com **Baixar pelo site oficial** e **Instalar via `winget`**), oferece **Executar tudo** com pop-up de confirmação (que vira **Cancelar [tarefa]** durante a execução), exibe **Reiniciar computador** somente quando dependências foram instaladas na sessão (preservando o estado ao voltar) e oferece **Criar novo assistente** diretamente quando WSL e Docker já estão prontos.
@@ -38,6 +40,6 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 # Executar o aplicativo nativo WinUI 3
 .\dist\Aukai.exe
 
-# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 54 casos BDD)
+# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 76 casos BDD)
 .\tests\verify-windows-app.ps1
 ```

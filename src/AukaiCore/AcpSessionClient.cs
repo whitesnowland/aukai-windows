@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net.WebSockets;
 using System.Text;
@@ -12,20 +13,24 @@ namespace AukaiWindowsCore
     public interface IAcpSessionClient : IDisposable
     {
         bool IsConnected { get; }
+        IReadOnlyList<ChatMessage> ReplayedHistory { get; }
         event Action<string> TextDeltaReceived;
         event Action<string> Disconnected;
-        Task ConnectAndInitializeAsync(Uri wsUri, CancellationToken ct);
+        Task ConnectAndInitializeAsync(Uri wsUri, CancellationToken ct, bool resumeLatestSession = true);
         Task<string> SendPromptAsync(string promptText, CancellationToken ct);
         Task CloseAsync();
     }
 
     public class AcpSessionClient : IAcpSessionClient
     {
+        private const string AssistantCwd = "/home/aukai/assistant";
+
         private readonly object _pendingLock = new object();
         private readonly object _accLock = new object();
         private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
         private readonly Dictionary<int, TaskCompletionSource<JsonElement>> _pending =
             new Dictionary<int, TaskCompletionSource<JsonElement>>();
+        private readonly List<ChatMessage> _replayedHistory = new List<ChatMessage>();
 
         private ClientWebSocket _ws;
         private CancellationTokenSource _readLoopCts;
@@ -33,15 +38,37 @@ namespace AukaiWindowsCore
         private int _nextId;
         private string _sessionId;
         private StringBuilder _turnAccumulator;
+        private bool _isReplayingHistory;
+        private string _lastReplayRole;
+        private string _lastReplayMessageId;
 
         public event Action<string> TextDeltaReceived;
         public event Action<string> Disconnected;
 
         public bool IsConnected => _ws != null && _ws.State == WebSocketState.Open;
 
-        public async Task ConnectAndInitializeAsync(Uri wsUri, CancellationToken ct)
+        public IReadOnlyList<ChatMessage> ReplayedHistory
+        {
+            get
+            {
+                lock (_accLock)
+                {
+                    return new List<ChatMessage>(_replayedHistory);
+                }
+            }
+        }
+
+        public async Task ConnectAndInitializeAsync(Uri wsUri, CancellationToken ct, bool resumeLatestSession = true)
         {
             await CloseAsync().ConfigureAwait(false);
+
+            lock (_accLock)
+            {
+                _replayedHistory.Clear();
+                _isReplayingHistory = false;
+                _lastReplayRole = null;
+                _lastReplayMessageId = null;
+            }
 
             _ws = new ClientWebSocket();
             await _ws.ConnectAsync(wsUri, ct).ConfigureAwait(false);
@@ -52,16 +79,93 @@ namespace AukaiWindowsCore
             var initParams = new Dictionary<string, object>
             {
                 { "protocolVersion", 1 },
-                { "clientInfo", new Dictionary<string, object> { { "name", "aukai-windows" }, { "version", "0.2.0" } } }
+                { "clientInfo", new Dictionary<string, object> { { "name", "aukai-windows" }, { "version", "0.4.0" } } }
             };
             var initResp = await SendRequestAsync("initialize", initParams, ct).ConfigureAwait(false);
             ThrowIfError(initResp);
 
+            if (resumeLatestSession)
+            {
+                bool loaded = await TryLoadLatestSessionAsync(ct).ConfigureAwait(false);
+                if (loaded)
+                {
+                    return;
+                }
+            }
+
+            await CreateNewSessionAsync(ct).ConfigureAwait(false);
+        }
+
+        private async Task<bool> TryLoadLatestSessionAsync(CancellationToken ct)
+        {
+            try
+            {
+                var listParams = new Dictionary<string, object>
+                {
+                    { "cwd", AssistantCwd }
+                };
+                var listResp = await SendRequestAsync("session/list", listParams, ct).ConfigureAwait(false);
+                if (HasRpcError(listResp)) return false;
+
+                var latestSid = ExtractLatestSessionId(listResp);
+                if (string.IsNullOrEmpty(latestSid)) return false;
+
+                lock (_accLock)
+                {
+                    _replayedHistory.Clear();
+                    _lastReplayRole = null;
+                    _lastReplayMessageId = null;
+                    _isReplayingHistory = true;
+                }
+
+                try
+                {
+                    var loadParams = new Dictionary<string, object>
+                    {
+                        { "sessionId", latestSid },
+                        { "cwd", AssistantCwd },
+                        { "mcpServers", Array.Empty<object>() }
+                    };
+                    var loadResp = await SendRequestAsync("session/load", loadParams, ct).ConfigureAwait(false);
+                    if (HasRpcError(loadResp))
+                    {
+                        lock (_accLock) { _replayedHistory.Clear(); }
+                        return false;
+                    }
+
+                    _sessionId = latestSid;
+                    return true;
+                }
+                finally
+                {
+                    lock (_accLock)
+                    {
+                        _isReplayingHistory = false;
+                        _lastReplayRole = null;
+                        _lastReplayMessageId = null;
+                    }
+                }
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                lock (_accLock)
+                {
+                    _isReplayingHistory = false;
+                    _replayedHistory.Clear();
+                    _lastReplayRole = null;
+                    _lastReplayMessageId = null;
+                }
+                return false;
+            }
+        }
+
+        private async Task CreateNewSessionAsync(CancellationToken ct)
+        {
             try
             {
                 var sessionParams = new Dictionary<string, object>
                 {
-                    { "cwd", "/home/aukai/assistant" },
+                    { "cwd", AssistantCwd },
                     { "mcpServers", Array.Empty<object>() }
                 };
                 var sessResp = await SendRequestAsync("session/new", sessionParams, ct).ConfigureAwait(false);
@@ -73,10 +177,60 @@ namespace AukaiWindowsCore
                     _sessionId = sidEl.GetString();
                 }
             }
-            catch
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
                 _sessionId = "default";
             }
+        }
+
+        private static bool HasRpcError(JsonElement resp)
+        {
+            return resp.TryGetProperty("error", out var err)
+                && err.ValueKind != JsonValueKind.Null
+                && err.ValueKind != JsonValueKind.Undefined;
+        }
+
+        private static string ExtractLatestSessionId(JsonElement listResp)
+        {
+            if (!listResp.TryGetProperty("result", out var res) || res.ValueKind != JsonValueKind.Object) return null;
+            if (!res.TryGetProperty("sessions", out var sessions) || sessions.ValueKind != JsonValueKind.Array) return null;
+
+            string bestSid = null;
+            DateTimeOffset bestTime = DateTimeOffset.MinValue;
+            bool hasBestTime = false;
+
+            foreach (var item in sessions.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string sid = null;
+                if (item.TryGetProperty("sessionId", out var sidEl) && sidEl.ValueKind == JsonValueKind.String)
+                {
+                    sid = sidEl.GetString();
+                }
+                else if (item.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                {
+                    sid = idEl.GetString();
+                }
+                if (string.IsNullOrWhiteSpace(sid)) continue;
+
+                if (item.TryGetProperty("updatedAt", out var updEl)
+                    && updEl.ValueKind == JsonValueKind.String
+                    && DateTimeOffset.TryParse(updEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed))
+                {
+                    if (!hasBestTime || parsed > bestTime)
+                    {
+                        bestTime = parsed;
+                        bestSid = sid;
+                        hasBestTime = true;
+                    }
+                }
+                else if (bestSid == null)
+                {
+                    bestSid = sid;
+                }
+            }
+
+            return bestSid;
         }
 
         public async Task<string> SendPromptAsync(string promptText, CancellationToken ct)
@@ -267,6 +421,15 @@ namespace AukaiWindowsCore
                 }
             }
 
+            // History replay during session/load: collect only user_message_chunk and agent_message_chunk
+            bool replaying;
+            lock (_accLock) { replaying = _isReplayingHistory; }
+            if (replaying)
+            {
+                CaptureReplayChunk(root);
+                return;
+            }
+
             // Streaming notification (e.g. session/update)
             var delta = ExtractStreamingDelta(root);
             if (!string.IsNullOrEmpty(delta))
@@ -276,6 +439,67 @@ namespace AukaiWindowsCore
                     _turnAccumulator?.Append(delta);
                 }
                 TextDeltaReceived?.Invoke(delta);
+            }
+        }
+
+        private void CaptureReplayChunk(JsonElement root)
+        {
+            if (!root.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object) return;
+            if (!p.TryGetProperty("update", out var u) || u.ValueKind != JsonValueKind.Object) return;
+            if (!u.TryGetProperty("sessionUpdate", out var kindEl) || kindEl.ValueKind != JsonValueKind.String) return;
+
+            var kind = kindEl.GetString();
+            string role;
+            if (string.Equals(kind, "user_message_chunk", StringComparison.OrdinalIgnoreCase))
+            {
+                role = "user";
+            }
+            else if (string.Equals(kind, "agent_message_chunk", StringComparison.OrdinalIgnoreCase))
+            {
+                role = "assistant";
+            }
+            else
+            {
+                // Explicitly exclude tool_call, tool_call_update, agent_thought_chunk, etc.
+                return;
+            }
+
+            string text = null;
+            if (u.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.Object
+                && c.TryGetProperty("text", out var ctEl) && ctEl.ValueKind == JsonValueKind.String)
+            {
+                text = ctEl.GetString();
+            }
+            else if (u.TryGetProperty("text", out var utEl) && utEl.ValueKind == JsonValueKind.String)
+            {
+                text = utEl.GetString();
+            }
+            if (string.IsNullOrEmpty(text)) return;
+
+            string messageId = null;
+            if (u.TryGetProperty("messageId", out var midEl) && midEl.ValueKind == JsonValueKind.String)
+            {
+                messageId = midEl.GetString();
+            }
+
+            lock (_accLock)
+            {
+                bool shouldAppend = _replayedHistory.Count > 0
+                    && string.Equals(_lastReplayRole, role, StringComparison.Ordinal)
+                    && ((!string.IsNullOrEmpty(messageId) && string.Equals(_lastReplayMessageId, messageId, StringComparison.Ordinal))
+                        || (string.IsNullOrEmpty(messageId) && string.IsNullOrEmpty(_lastReplayMessageId) && role == "assistant"));
+
+                if (shouldAppend)
+                {
+                    _replayedHistory[_replayedHistory.Count - 1].Content += text;
+                }
+                else
+                {
+                    _replayedHistory.Add(new ChatMessage(role, text));
+                }
+
+                _lastReplayRole = role;
+                _lastReplayMessageId = messageId;
             }
         }
 

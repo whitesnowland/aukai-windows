@@ -142,20 +142,38 @@ namespace AukaiCoreTests
         }
     }
 
+    internal class MockReplayEvent
+    {
+        public string Kind { get; set; }
+        public string Text { get; set; }
+        public string MessageId { get; set; }
+    }
+
+    internal class MockStoredSession
+    {
+        public string SessionId { get; set; }
+        public DateTimeOffset UpdatedAt { get; set; }
+        public List<MockReplayEvent> Events { get; set; } = new List<MockReplayEvent>();
+    }
+
     internal class InMemoryMockRuntimeServer : IDisposable
     {
         private readonly TcpListener _listener;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly Task _acceptLoop;
+        private readonly object _sessionsLock = new object();
+        private int _sessionSeq = 0;
 
         public int Port { get; private set; }
         public string BaseUrl => "http://127.0.0.1:" + Port;
         public bool IsOnline = true;
         public bool Authenticated = true;
+        public bool FailSessionLoad = false;
         public int ActiveSessions = 0;
         public int PeakSessions = 0;
         public string ExpectedLoginCode = "CODE-OK-777";
         public string NextReply = "Olá! Qual nome você gostaria de me dar?";
+        public List<MockStoredSession> StoredSessions { get; } = new List<MockStoredSession>();
 
         public InMemoryMockRuntimeServer()
         {
@@ -323,17 +341,138 @@ namespace AukaiCoreTests
                             { "result", new Dictionary<string, object> { { "protocolVersion", 1 } } }
                         }), ct).ConfigureAwait(false);
                     }
-                    else if (method == "session/new")
+                    else if (method == "session/list")
                     {
+                        var listed = new List<Dictionary<string, object>>();
+                        lock (_sessionsLock)
+                        {
+                            foreach (var s in StoredSessions)
+                            {
+                                listed.Add(new Dictionary<string, object>
+                                {
+                                    { "sessionId", s.SessionId },
+                                    { "cwd", "/home/aukai/assistant" },
+                                    { "updatedAt", s.UpdatedAt.ToString("O") }
+                                });
+                            }
+                        }
                         await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
                         {
                             { "jsonrpc", "2.0" },
                             { "id", id },
-                            { "result", new Dictionary<string, object> { { "sessionId", "sess-1" } } }
+                            { "result", new Dictionary<string, object> { { "sessions", listed } } }
+                        }), ct).ConfigureAwait(false);
+                    }
+                    else if (method == "session/load")
+                    {
+                        string reqSid = null;
+                        if (root.TryGetProperty("params", out var lp) && lp.ValueKind == JsonValueKind.Object
+                            && lp.TryGetProperty("sessionId", out var sidEl) && sidEl.ValueKind == JsonValueKind.String)
+                        {
+                            reqSid = sidEl.GetString();
+                        }
+
+                        MockStoredSession target = null;
+                        lock (_sessionsLock)
+                        {
+                            target = StoredSessions.Find(s => s.SessionId == reqSid);
+                        }
+
+                        if (FailSessionLoad || target == null)
+                        {
+                            await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                            {
+                                { "jsonrpc", "2.0" },
+                                { "id", id },
+                                { "error", new Dictionary<string, object> { { "code", -32000 }, { "message", "Session not found" } } }
+                            }), ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            List<MockReplayEvent> snapshot;
+                            lock (_sessionsLock)
+                            {
+                                snapshot = new List<MockReplayEvent>(target.Events);
+                            }
+
+                            foreach (var ev in snapshot)
+                            {
+                                var upd = new Dictionary<string, object>
+                                {
+                                    { "sessionUpdate", ev.Kind },
+                                    { "content", new Dictionary<string, object> { { "type", "text" }, { "text", ev.Text } } }
+                                };
+                                if (!string.IsNullOrEmpty(ev.MessageId))
+                                {
+                                    upd["messageId"] = ev.MessageId;
+                                }
+                                await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                                {
+                                    { "jsonrpc", "2.0" },
+                                    { "method", "session/update" },
+                                    { "params", new Dictionary<string, object> { { "update", upd } } }
+                                }), ct).ConfigureAwait(false);
+                            }
+
+                            await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                            {
+                                { "jsonrpc", "2.0" },
+                                { "id", id },
+                                { "result", new Dictionary<string, object> { { "sessionId", target.SessionId } } }
+                            }), ct).ConfigureAwait(false);
+                        }
+                    }
+                    else if (method == "session/new")
+                    {
+                        var newId = "sess-" + Interlocked.Increment(ref _sessionSeq);
+                        lock (_sessionsLock)
+                        {
+                            StoredSessions.Add(new MockStoredSession
+                            {
+                                SessionId = newId,
+                                UpdatedAt = DateTimeOffset.UtcNow.AddSeconds(_sessionSeq)
+                            });
+                        }
+                        await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
+                        {
+                            { "jsonrpc", "2.0" },
+                            { "id", id },
+                            { "result", new Dictionary<string, object> { { "sessionId", newId } } }
                         }), ct).ConfigureAwait(false);
                     }
                     else if (method == "session/prompt")
                     {
+                        string promptSid = null;
+                        string promptText = null;
+                        if (root.TryGetProperty("params", out var pp) && pp.ValueKind == JsonValueKind.Object)
+                        {
+                            if (pp.TryGetProperty("sessionId", out var pSidEl) && pSidEl.ValueKind == JsonValueKind.String)
+                            {
+                                promptSid = pSidEl.GetString();
+                            }
+                            if (pp.TryGetProperty("prompt", out var pArr) && pArr.ValueKind == JsonValueKind.Array && pArr.GetArrayLength() > 0)
+                            {
+                                var first = pArr[0];
+                                if (first.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String)
+                                {
+                                    promptText = tEl.GetString();
+                                }
+                            }
+                        }
+
+                        lock (_sessionsLock)
+                        {
+                            var sess = StoredSessions.Find(s => s.SessionId == promptSid);
+                            if (sess != null)
+                            {
+                                if (!string.IsNullOrEmpty(promptText))
+                                {
+                                    sess.Events.Add(new MockReplayEvent { Kind = "user_message_chunk", Text = promptText });
+                                }
+                                sess.Events.Add(new MockReplayEvent { Kind = "agent_message_chunk", Text = NextReply, MessageId = "msg-" + sess.Events.Count });
+                                sess.UpdatedAt = DateTimeOffset.UtcNow.AddSeconds(Interlocked.Increment(ref _sessionSeq));
+                            }
+                        }
                         // Internal thought chunk must NOT leak into visible response
                         await SendWsTextAsync(stream, JsonSerializer.Serialize(new Dictionary<string, object>
                         {
@@ -517,6 +656,7 @@ namespace AukaiCoreTests
             await TestScenario7And8And9And10DailyChatOfflineAndRestartAsync();
             await TestScenario11And12ConcurrentInterfacesAndGracefulShutdownAsync();
             await TestDesktopOnboardingScenariosAsync();
+            await TestContinuousAssistantSessionScenariosAsync();
 
             Console.WriteLine($"\nResultado AukaiCore.Tests: {_passed} passou, {_failed} falhou.");
             return _failed == 0 ? 0 : 1;
@@ -806,6 +946,8 @@ namespace AukaiCoreTests
                     await ctrl.ShutdownAsync();
                 }
 
+                if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+
                 // Desktop Onboarding Scenario 2 & 3 & 4 & 5: No local container -> New Environment Setup -> Manual step-by-step
                 using (var runtimeClient = new RuntimeClient())
                 {
@@ -1037,6 +1179,245 @@ namespace AukaiCoreTests
             finally
             {
                 if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+            }
+        }
+
+        private static async Task TestContinuousAssistantSessionScenariosAsync()
+        {
+            var tmpPrefs = Path.Combine(Path.GetTempPath(), "aukai-cont-" + Guid.NewGuid().ToString("N") + ".json");
+            var tmpPrefsOtherClient = Path.Combine(Path.GetTempPath(), "aukai-cont-b-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                // Scenario 1, 2, 3, 4 & 8: First run -> onboarding saves prefs -> reopen skips onboarding,
+                // resumes latest session with 25 real msgs + internal tool/thought noise, loads 10 -> 20 -> 25 on scroll,
+                // and second client loads the same latest conversation.
+                using (var runtimeClient = new RuntimeClient())
+                using (var server = new InMemoryMockRuntimeServer { Authenticated = true })
+                {
+                    var olderSession = new MockStoredSession
+                    {
+                        SessionId = "sess-older",
+                        UpdatedAt = DateTimeOffset.UtcNow.AddHours(-2)
+                    };
+                    olderSession.Events.Add(new MockReplayEvent { Kind = "user_message_chunk", Text = "Mensagem antiga" });
+                    olderSession.Events.Add(new MockReplayEvent { Kind = "agent_message_chunk", Text = "Resposta antiga", MessageId = "old-1" });
+
+                    var latestSession = new MockStoredSession
+                    {
+                        SessionId = "sess-latest",
+                        UpdatedAt = DateTimeOffset.UtcNow.AddMinutes(-1)
+                    };
+                    // 25 real messages (13 user + 12 assistant) interspersed with tool_call, tool_call_update,
+                    // agent_thought_chunk noise, AND multi-chunk message streaming (with and without messageId)
+                    for (int i = 1; i <= 25; i++)
+                    {
+                        latestSession.Events.Add(new MockReplayEvent { Kind = "tool_call", Text = "read_file soul.md #" + i });
+                        latestSession.Events.Add(new MockReplayEvent { Kind = "tool_call_update", Text = "completed soul.md #" + i });
+                        latestSession.Events.Add(new MockReplayEvent { Kind = "agent_thought_chunk", Text = "[SECRET_THOUGHT_" + i + "]" });
+                        if (i == 25)
+                        {
+                            // Multi-chunk user message with same messageId -> must aggregate into a single "Msg-25"
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "user_message_chunk", Text = "Msg-", MessageId = "u-25" });
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "user_message_chunk", Text = "25", MessageId = "u-25" });
+                        }
+                        else if (i == 24)
+                        {
+                            // Multi-chunk assistant message WITHOUT messageId -> must aggregate into a single "Msg-24"
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "agent_message_chunk", Text = "Msg-" });
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "agent_message_chunk", Text = "24" });
+                        }
+                        else if (i == 22)
+                        {
+                            // Multi-chunk assistant message WITH matching messageId -> must aggregate into a single "Msg-22"
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "agent_message_chunk", Text = "Msg-", MessageId = "m-22" });
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "agent_message_chunk", Text = "22", MessageId = "m-22" });
+                        }
+                        else if (i % 2 == 1)
+                        {
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "user_message_chunk", Text = "Msg-" + i });
+                        }
+                        else
+                        {
+                            latestSession.Events.Add(new MockReplayEvent { Kind = "agent_message_chunk", Text = "Msg-" + i, MessageId = "m-" + i });
+                        }
+                    }
+
+                    // Put older first to ensure client sorts by updatedAt (not blindly taking index 0)
+                    server.StoredSessions.Add(olderSession);
+                    server.StoredSessions.Add(latestSession);
+
+                    var runner = new FakeProcessRunner();
+                    var localEnv = new LocalEnvironmentManager(runner, runtimeClient, port: server.Port);
+                    var desktopEnv = new DesktopEnvironmentService(runner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+
+                    // Scenario 1: First run without saved prefs -> stays in Onboarding without auto-connecting
+                    var firstCtrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+                    await firstCtrl.StartOnboardingAsync();
+                    Assert(firstCtrl.CurrentScreen == AppScreenState.Onboarding && firstCtrl.LocalOnboardingEndpoint != null && firstCtrl.Status == ConnectionStatus.Disconnected,
+                        "Continuous Session Scenario 1: primeira abertura sem prefs permanece no onboarding sem conectar");
+
+                    await firstCtrl.ConnectToLocalOnboardingAsync();
+                    Assert(firstCtrl.CurrentScreen == AppScreenState.Chat && File.Exists(tmpPrefs),
+                        "Continuous Session Scenario 1: conexao explicita salva preferencia de conexao");
+                    await firstCtrl.ShutdownAsync();
+
+                    // Scenario 2 & 8: Reopen with saved prefs -> skips onboarding, loads latest session, only 10 real messages visible, 0 live deltas during replay
+                    int replayLiveDeltas = 0;
+                    var reopenedCtrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+                    reopenedCtrl.AssistantChunkReceived += _ => Interlocked.Increment(ref replayLiveDeltas);
+                    await reopenedCtrl.StartOnboardingAsync();
+                    Assert(reopenedCtrl.CurrentScreen == AppScreenState.Chat && reopenedCtrl.Status == ConnectionStatus.Online,
+                        "Continuous Session Scenario 2: reabertura com preferencia salva pula onboarding e abre direto no chat");
+                    Assert(replayLiveDeltas == 0,
+                        "Continuous Session Scenario 8: replay de session/load nao dispara AssistantChunkReceived ao vivo");
+                    Assert(reopenedCtrl.TotalHistoryCount == 25 && reopenedCtrl.Messages.Count == 10 && reopenedCtrl.HasMoreHistory,
+                        "Continuous Session Scenario 2 & 8: carrega 25 mensagens reais agregadas filtrando tool/thought e exibe apenas as 10 ultimas");
+                    Assert(reopenedCtrl.Messages[0].Content == "Msg-16"
+                        && reopenedCtrl.Messages[6].Content == "Msg-22"
+                        && reopenedCtrl.Messages[8].Content == "Msg-24"
+                        && reopenedCtrl.Messages[9].Content == "Msg-25",
+                        "Continuous Session Scenario 2: janela inicial mostra Msg-16 ate Msg-25 com chunks multi-parte agregados");
+                    Assert(!reopenedCtrl.Messages.Exists(m => m.Content.Contains("SECRET_THOUGHT") || m.Content.Contains("read_file") || m.Content.Contains("completed soul.md")),
+                        "Continuous Session Scenario 8: eventos internos (tool_call, tool_call_update, thought) nunca aparecem");
+
+                    // Send a new message while HasMoreHistory == true, then paginate older messages -> chronological order with zero duplicates
+                    server.NextReply = "Resposta-27";
+                    await reopenedCtrl.SendChatMessageAsync("Msg-26");
+                    Assert(reopenedCtrl.TotalHistoryCount == 27 && reopenedCtrl.Messages.Count == 12 && reopenedCtrl.Messages[11].Content == "Resposta-27",
+                        "Continuous Session Scenario 3: enviar nova mensagem com historico paginado mantem contagem sincronizada");
+
+                    // Scenario 3: Pagination on scroll up (12 -> 22 -> 27 -> no-op)
+                    var page1 = reopenedCtrl.LoadOlderMessages();
+                    Assert(page1.Count == 10 && reopenedCtrl.Messages.Count == 22 && reopenedCtrl.Messages[0].Content == "Msg-6" && reopenedCtrl.Messages[21].Content == "Resposta-27" && reopenedCtrl.HasMoreHistory,
+                        "Continuous Session Scenario 3: primeiro scroll carrega mais 10 mensagens (total 22, iniciando em Msg-6)");
+
+                    var page2 = reopenedCtrl.LoadOlderMessages();
+                    Assert(page2.Count == 5 && reopenedCtrl.Messages.Count == 27 && reopenedCtrl.Messages[0].Content == "Msg-1" && !reopenedCtrl.HasMoreHistory,
+                        "Continuous Session Scenario 3: segundo scroll carrega as 5 restantes (total 27, inicio da conversa)");
+
+                    var page3 = reopenedCtrl.LoadOlderMessages();
+                    Assert(page3.Count == 0 && reopenedCtrl.Messages.Count == 27,
+                        "Continuous Session Scenario 3: scroll adicional apos inicio nao carrega duplicatas");
+
+                    // forceOnboarding: true must stay in Onboarding even with saved prefs
+                    await reopenedCtrl.StartOnboardingAsync(forceOnboarding: true);
+                    Assert(reopenedCtrl.CurrentScreen == AppScreenState.Onboarding,
+                        "Continuous Session BR-01: forceOnboarding=true abre Onboarding mesmo com preferencia salva");
+
+                    await reopenedCtrl.ShutdownAsync();
+
+                    // Scenario 4: Second distinct client connects to same assistant -> loads same latest conversation (now 27 msgs)
+                    var otherPrefs = new PreferencesStore(tmpPrefsOtherClient);
+                    otherPrefs.Save(new AppPreferences
+                    {
+                        DefaultBaseUrl = server.BaseUrl,
+                        DefaultDisplayName = "Aukai (Outro cliente)",
+                        DefaultOrigin = RuntimeOrigin.Local.ToString()
+                    });
+                    var secondClient = new AppController(otherPrefs, runtimeClient, discovery, localEnv, null, desktopEnv);
+                    await secondClient.StartOnboardingAsync();
+                    Assert(secondClient.CurrentScreen == AppScreenState.Chat
+                        && secondClient.Messages.Count == 10
+                        && secondClient.Messages[9].Content == "Resposta-27",
+                        "Continuous Session Scenario 4: outro cliente carrega automaticamente a mesma conversa mais recente");
+
+                    // Scenario 6 & MAJOR-01 regression: RestartSession -> send message -> RetryLastActionAsync resumes (does NOT wipe!)
+                    server.NextReply = "Nova conversa iniciada!";
+                    await secondClient.RestartSessionAsync();
+                    Assert(secondClient.CurrentScreen == AppScreenState.Chat && secondClient.Messages.Count == 0,
+                        "Continuous Session Scenario 6: Reiniciar sessao inicia nova conversa limpa");
+                    await secondClient.SendChatMessageAsync("Ola na nova sessao");
+
+                    await secondClient.RetryLastActionAsync();
+                    Assert(secondClient.CurrentScreen == AppScreenState.Chat
+                        && secondClient.Messages.Count == 2
+                        && secondClient.Messages[0].Content == "Ola na nova sessao"
+                        && secondClient.Messages[1].Content == "Nova conversa iniciada!",
+                        "Continuous Session MAJOR-01: Tentar novamente apos Reiniciar sessao retoma a conversa sem apaga-la");
+                    await secondClient.ShutdownAsync();
+
+                    var afterRestartCtrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+                    await afterRestartCtrl.StartOnboardingAsync();
+                    Assert(afterRestartCtrl.CurrentScreen == AppScreenState.Chat
+                        && afterRestartCtrl.Messages.Count == 2
+                        && afterRestartCtrl.Messages[0].Content == "Ola na nova sessao"
+                        && afterRestartCtrl.Messages[1].Content == "Nova conversa iniciada!",
+                        "Continuous Session Scenario 6: reabertura apos Reiniciar sessao carrega a nova sessao como mais recente");
+                    await afterRestartCtrl.ShutdownAsync();
+
+                    // BR-02: Saved assistant online but unauthenticated -> LoginRequired -> login -> resumes latest session
+                    server.Authenticated = false;
+                    var unauthCtrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+                    await unauthCtrl.StartOnboardingAsync();
+                    Assert(unauthCtrl.CurrentScreen == AppScreenState.LoginRequired && unauthCtrl.Status == ConnectionStatus.LoginRequired,
+                        "Continuous Session BR-02: assistente salvo sem autenticacao direciona ao login oficial");
+                    var loginRes = await unauthCtrl.SubmitLoginCodeAsync("CODE-OK-777");
+                    Assert(loginRes.Authenticated && unauthCtrl.CurrentScreen == AppScreenState.Chat && unauthCtrl.Messages.Count == 2,
+                        "Continuous Session BR-02: apos login oficial retoma automaticamente a ultima conversa");
+                    await unauthCtrl.ShutdownAsync();
+
+                    // Resilience: session/load error falls back cleanly to session/new without crashing
+                    server.FailSessionLoad = true;
+                    var fallbackCtrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+                    await fallbackCtrl.StartOnboardingAsync();
+                    Assert(fallbackCtrl.CurrentScreen == AppScreenState.Chat && fallbackCtrl.Status == ConnectionStatus.Online,
+                        "Continuous Session Resilience: falha em session/load faz fallback limpo para session/new");
+                    await fallbackCtrl.ShutdownAsync();
+                    server.FailSessionLoad = false;
+
+                    // Scenario 7: Saved assistant offline on reopen -> DefaultOffline with retry
+                    server.IsOnline = false;
+                    var offlineCtrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+                    await offlineCtrl.StartOnboardingAsync();
+                    Assert(offlineCtrl.CurrentScreen == AppScreenState.DefaultOffline && offlineCtrl.Status == ConnectionStatus.Offline,
+                        "Continuous Session Scenario 7: assistente salvo offline informa indisponibilidade sem travar");
+
+                    server.IsOnline = true;
+                    await offlineCtrl.RetryLastActionAsync();
+                    Assert(offlineCtrl.CurrentScreen == AppScreenState.Chat && offlineCtrl.Status == ConnectionStatus.Online,
+                        "Continuous Session Scenario 7: Tentar novamente reconecta assim que assistente volta online");
+                    await offlineCtrl.ShutdownAsync();
+                }
+
+                // Scenario 5: First conversation ever (server has 0 prior sessions -> creates session/new cleanly)
+                using (var runtimeClient = new RuntimeClient())
+                using (var emptyServer = new InMemoryMockRuntimeServer { Authenticated = true })
+                {
+                    var freshPrefsPath = Path.Combine(Path.GetTempPath(), "aukai-cont-empty-" + Guid.NewGuid().ToString("N") + ".json");
+                    try
+                    {
+                        var runner = new FakeProcessRunner();
+                        var localEnv = new LocalEnvironmentManager(runner, runtimeClient, port: emptyServer.Port);
+                        var desktopEnv = new DesktopEnvironmentService(runner);
+                        var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                        var prefs = new PreferencesStore(freshPrefsPath);
+                        prefs.Save(new AppPreferences
+                        {
+                            DefaultBaseUrl = emptyServer.BaseUrl,
+                            DefaultDisplayName = "Aukai (Novo)",
+                            DefaultOrigin = RuntimeOrigin.Local.ToString()
+                        });
+
+                        var ctrl = new AppController(prefs, runtimeClient, discovery, localEnv, null, desktopEnv);
+                        await ctrl.StartOnboardingAsync();
+                        Assert(ctrl.CurrentScreen == AppScreenState.Chat
+                            && ctrl.Status == ConnectionStatus.Online
+                            && ctrl.Messages.Count == 0
+                            && !ctrl.HasMoreHistory,
+                            "Continuous Session Scenario 5: primeiro uso sem sessoes anteriores inicia primeira conversa normalmente");
+                        await ctrl.ShutdownAsync();
+                    }
+                    finally
+                    {
+                        if (File.Exists(freshPrefsPath)) File.Delete(freshPrefsPath);
+                    }
+                }
+            }
+            finally
+            {
+                if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+                if (File.Exists(tmpPrefsOtherClient)) File.Delete(tmpPrefsOtherClient);
             }
         }
     }

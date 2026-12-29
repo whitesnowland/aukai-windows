@@ -6,6 +6,13 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- Persistência de conexão e conversa única contínua (`continuous-assistant-session`: `BR-01`–`BR-06`): após a primeira conexão no onboarding, o aplicativo lembra o assistente salvo em `%LOCALAPPDATA%\Aukai\config.json` (sem tokens/credenciais), reconecta automaticamente nas aberturas seguintes e retoma silenciosamente a última sessão no runtime via `session/list` + `session/load` com replay filtrado (excluindo `tool_call`, `tool_call_update` e `agent_thought_chunk`).
+- Carregamento paginado sob demanda no chat: exibe inicialmente apenas as 10 últimas mensagens e carrega mais 10 mensagens anteriores a cada scroll até o topo mantendo a posição de leitura.
+- Cobertura BDD expandida em `tests/AukaiCore.Tests/Program.cs` cobrindo os 8 cenários de `continuous-assistant-session` (total de 76 verificações automatizadas).
+
 ## [0.3.2] - 2026-12-29
 
 ### Fixed
