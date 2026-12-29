@@ -4,7 +4,10 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 
 ---
 
-## Principais Capacidades (`v0.2.0`)
+## Principais Capacidades (`v0.3.0`)
+
+- **Onboarding desktop passo a passo (`desktop-onboarding`):** ao abrir, verifica se já há container local rodando sem conectar automaticamente e exibe as opções **Conectar ao assistente local**, **Procurar na rede (Em breve)** e **Configurar um novo ambiente**.
+- **Configuração guiada de nova máquina Windows:** verifica **1. WSL** → **2. Docker Desktop** (com **Baixar pelo site oficial** e **Instalar via `winget`**), oferece **Executar tudo** com pop-up de confirmação (que vira **Cancelar [tarefa]** durante a execução), preserva o estado ao voltar/retornar e finaliza com **Reiniciar computador** confirmado.
 
 - **Design nativo Windows 10/11 (Fluent + WinUI 3):** titlebar nativa customizada (`ExtendsContentIntoTitleBar`) integrando o seletor `● Aukai ▾` ao lado dos botões nativos de janela e Snap Layouts, com material **Mica** no Windows 11 e fallback limpo no Windows 10.
 - **Pronto para MSIX / Microsoft Store:** inclui `src/AukaiApp/Package.appxmanifest` com suporte mínimo Windows 10 1809 (`10.0.17763.0`) e `runFullTrust`, além de build local *unpackaged* (`WindowsPackageType=None`) sem necessidade de certificado.
@@ -35,6 +38,6 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 # Executar o aplicativo nativo WinUI 3
 .\dist\Aukai.exe
 
-# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 30 testes BDD)
+# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 52 casos BDD)
 .\tests\verify-windows-app.ps1
 ```

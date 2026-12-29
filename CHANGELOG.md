@@ -6,6 +6,17 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+### Added
+- Fluxo de **Desktop Onboarding** (`docs/specs/desktop-onboarding.md`, `docs/plans/desktop-onboarding.md`): verificação inicial do container local sem conexão automática e tela inicial vertical com **Conectar ao assistente local**, **Procurar na rede (Em breve — desabilitado)** e **Configurar um novo ambiente** (`desktop-onboarding`: `BR-01`, `BR-02`).
+- Serviço `DesktopEnvironmentService` (`src/AukaiCore/DesktopEnvironmentService.cs`) para detecção de **WSL**, **Docker Desktop** e **`winget`**, instalação individual cancelável (`wsl --install --no-distribution` e `winget install Docker.DockerDesktop`), abertura do site oficial do Docker e reinicialização confirmada do Windows (`shutdown /r /t 0`) (`desktop-onboarding`: `BR-03`–`BR-07`).
+- Tela **Configurar um novo ambiente** em WinUI 3 com botão superior **Executar tudo** (com pop-up de confirmação que se transforma em **Cancelar [tarefa]** durante a execução), cards ordenados (**1. WSL** → **2. Docker Desktop**), marca (`a_` / `Aukai_`) oculta durante o onboarding, preservação de estado ao voltar/retornar, desabilitação de **Verificar novamente** quando pronto e ação final **Reiniciar computador** (`desktop-onboarding`: `BR-02`–`BR-07`).
+- 22 novos casos BDD em `tests/AukaiCore.Tests/Program.cs` cobrindo `Scenario 1`–`Scenario 8` de `desktop-onboarding` (total de 52 verificações automatizadas).
+
+### Fixed
+- Preservação de mensagens de erro/status nas revalidações pós-etapa, normalização CRLF em saídas de processos Windows, uso de diretório de trabalho local ao executar `wsl`/`winget` a partir de compartilhamentos UNC e encerramento limpo de sessões ACP ao retornar ao onboarding.
+
 ## [0.2.0] - 2026-12-28
 
 ### Changed

@@ -20,6 +20,8 @@ namespace AukaiWindowsCore
 
     public enum AppScreenState
     {
+        Onboarding,
+        NewEnvironmentSetup,
         Discovering,
         WelcomeChoice,
         RemoteSuggested,
@@ -29,6 +31,62 @@ namespace AukaiWindowsCore
         LoginRequired,
         Chat,
         Error
+    }
+
+    public enum RuntimeCheckStatus
+    {
+        Unknown,
+        Checking,
+        Ready,
+        Stopped,
+        Missing,
+        Installing,
+        Error
+    }
+
+    public enum SetupStepKind
+    {
+        Wsl,
+        Docker
+    }
+
+    public class DesktopEnvironmentReport
+    {
+        public RuntimeCheckStatus WslStatus { get; set; }
+        public string WslDetail { get; set; }
+        public RuntimeCheckStatus DockerStatus { get; set; }
+        public string DockerDetail { get; set; }
+        public bool WingetAvailable { get; set; }
+        public string WingetDetail { get; set; }
+        public string TechnicalDetails { get; set; }
+
+        public bool IsWslReady
+        {
+            get { return WslStatus == RuntimeCheckStatus.Ready; }
+        }
+
+        public bool IsDockerInstalled
+        {
+            get { return DockerStatus == RuntimeCheckStatus.Ready || DockerStatus == RuntimeCheckStatus.Stopped; }
+        }
+
+        public bool IsReadyToAdvance
+        {
+            get { return IsWslReady && IsDockerInstalled; }
+        }
+
+        public bool HasExecutablePendingSteps
+        {
+            get { return !IsWslReady || (!IsDockerInstalled && WingetAvailable); }
+        }
+    }
+
+    public class SetupOperationResult
+    {
+        public bool Success { get; set; }
+        public bool Cancelled { get; set; }
+        public string HumanMessage { get; set; }
+        public string TechnicalDetails { get; set; }
     }
 
     public enum ConnectionStatus
