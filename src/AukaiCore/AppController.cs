@@ -12,15 +12,25 @@ namespace AukaiWindowsCore
         private readonly IRuntimeClient _runtimeClient;
         private readonly IDiscoveryService _discoveryService;
         private readonly ILocalEnvironmentManager _localEnv;
+        private readonly IDesktopEnvironmentService _desktopEnv;
         private readonly Func<IAcpSessionClient> _acpFactory;
 
         private IAcpSessionClient _activeSession;
         private CancellationTokenSource _localOpCts;
+        private CancellationTokenSource _setupOpCts;
         private Func<Task> _lastRetryAction;
 
         public AppScreenState CurrentScreen { get; private set; }
         public ConnectionStatus Status { get; private set; }
         public AssistantEndpoint ActiveEndpoint { get; private set; }
+        public AssistantEndpoint LocalOnboardingEndpoint { get; private set; }
+        public bool IsCheckingLocalOnboarding { get; private set; }
+        public DesktopEnvironmentReport EnvironmentReport { get; private set; }
+        public bool IsCheckingEnvironment { get; private set; }
+        public bool IsSetupCompleteAwaitingReboot { get; private set; }
+        public SetupStepKind? ActiveSetupStep { get; private set; }
+        public string SetupStatusMessage { get; private set; }
+        public string SetupErrorMessage { get; private set; }
         public List<AssistantEndpoint> DiscoveredEndpoints { get; private set; }
         public List<ChatMessage> Messages { get; private set; }
         public string ActiveLoginUrl { get; private set; }
@@ -37,15 +47,17 @@ namespace AukaiWindowsCore
             IRuntimeClient runtimeClient,
             IDiscoveryService discoveryService,
             ILocalEnvironmentManager localEnv,
-            Func<IAcpSessionClient> acpFactory = null)
+            Func<IAcpSessionClient> acpFactory = null,
+            IDesktopEnvironmentService desktopEnv = null)
         {
             _prefsStore = prefsStore;
             _runtimeClient = runtimeClient;
             _discoveryService = discoveryService;
             _localEnv = localEnv;
+            _desktopEnv = desktopEnv ?? new DesktopEnvironmentService(new SystemProcessRunner());
             _acpFactory = acpFactory ?? (delegate { return (IAcpSessionClient)new AcpSessionClient(); });
 
-            CurrentScreen = AppScreenState.Discovering;
+            CurrentScreen = AppScreenState.Onboarding;
             Status = ConnectionStatus.Disconnected;
             DiscoveredEndpoints = new List<AssistantEndpoint>();
             Messages = new List<ChatMessage>();
@@ -55,6 +67,319 @@ namespace AukaiWindowsCore
         {
             var handler = StateChanged;
             if (handler != null) handler();
+        }
+
+        public async Task StartOnboardingAsync(CancellationToken ct = default(CancellationToken))
+        {
+            CancelPendingLocalOperation();
+            CancelPendingSetupOperation();
+            await CloseActiveSessionAsync().ConfigureAwait(false);
+
+            LastHumanError = null;
+            LastTechnicalDetails = null;
+            if (!IsSetupCompleteAwaitingReboot)
+            {
+                SetupErrorMessage = null;
+                SetupStatusMessage = null;
+            }
+            LocalOnboardingEndpoint = null;
+            IsCheckingLocalOnboarding = true;
+            CurrentScreen = AppScreenState.Onboarding;
+            Status = ConnectionStatus.Disconnected;
+            NotifyStateChanged();
+
+            RuntimeHealth localHealth = null;
+            try
+            {
+                localHealth = await _runtimeClient.CheckHealthAsync(
+                    _localEnv.LocalBaseUrl,
+                    TimeSpan.FromSeconds(2),
+                    ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                localHealth = null;
+            }
+
+            if (localHealth != null)
+            {
+                LocalOnboardingEndpoint = new AssistantEndpoint
+                {
+                    BaseUrl = _localEnv.LocalBaseUrl,
+                    DisplayName = "Aukai (Este computador)",
+                    Origin = RuntimeOrigin.Local,
+                    Health = localHealth
+                };
+            }
+
+            IsCheckingLocalOnboarding = false;
+            NotifyStateChanged();
+        }
+
+        public async Task ConnectToLocalOnboardingAsync(CancellationToken ct = default(CancellationToken))
+        {
+            if (LocalOnboardingEndpoint == null) return;
+            await ConnectToEndpointAsync(LocalOnboardingEndpoint, ct).ConfigureAwait(false);
+        }
+
+        public async Task OpenNewEnvironmentSetupAsync(CancellationToken ct = default(CancellationToken))
+        {
+            if (IsSetupCompleteAwaitingReboot && EnvironmentReport != null)
+            {
+                CurrentScreen = AppScreenState.NewEnvironmentSetup;
+                NotifyStateChanged();
+                return;
+            }
+
+            CancelPendingSetupOperation();
+            SetupStatusMessage = null;
+            SetupErrorMessage = null;
+            ActiveSetupStep = null;
+            CurrentScreen = AppScreenState.NewEnvironmentSetup;
+            NotifyStateChanged();
+
+            await RefreshEnvironmentCheckAsync(ct).ConfigureAwait(false);
+        }
+
+        public async Task RefreshEnvironmentCheckAsync(CancellationToken ct = default(CancellationToken), bool preserveMessages = false)
+        {
+            if (ActiveSetupStep.HasValue || IsSetupCompleteAwaitingReboot) return;
+            IsCheckingEnvironment = true;
+            if (!preserveMessages)
+            {
+                SetupErrorMessage = null;
+            }
+            NotifyStateChanged();
+
+            try
+            {
+                var report = await _desktopEnv.CheckEnvironmentAsync(ct).ConfigureAwait(false);
+                EnvironmentReport = report;
+                if (report.IsReadyToAdvance)
+                {
+                    IsSetupCompleteAwaitingReboot = true;
+                    SetupErrorMessage = null;
+                    SetupStatusMessage = "Tudo pronto! Reinicie o computador para concluir a ativação do WSL e do Docker Desktop.";
+                }
+            }
+            catch (Exception ex)
+            {
+                SetupErrorMessage = "Não foi possível verificar o ambiente local: " + ex.Message;
+            }
+            finally
+            {
+                IsCheckingEnvironment = false;
+                NotifyStateChanged();
+            }
+        }
+
+        public async Task RunWslInstallAsync()
+        {
+            if (ActiveSetupStep.HasValue || IsCheckingEnvironment) return;
+
+            CancelPendingSetupOperation();
+            _setupOpCts = new CancellationTokenSource();
+            var ct = _setupOpCts.Token;
+
+            ActiveSetupStep = SetupStepKind.Wsl;
+            SetupErrorMessage = null;
+            SetupStatusMessage = "Instalando o WSL no Windows... Pode ser solicitada permissão de administrador.";
+            NotifyStateChanged();
+
+            try
+            {
+                var res = await _desktopEnv.InstallWslAsync(null, ct).ConfigureAwait(false);
+                if (res.Success)
+                {
+                    SetupStatusMessage = res.HumanMessage;
+                }
+                else
+                {
+                    SetupStatusMessage = null;
+                    SetupErrorMessage = res.HumanMessage;
+                }
+            }
+            finally
+            {
+                ActiveSetupStep = null;
+                NotifyStateChanged();
+            }
+
+            await RefreshEnvironmentCheckAsync(default(CancellationToken), true).ConfigureAwait(false);
+        }
+
+        public async Task RunDockerWingetInstallAsync()
+        {
+            if (ActiveSetupStep.HasValue || IsCheckingEnvironment) return;
+
+            if (EnvironmentReport == null)
+            {
+                await RefreshEnvironmentCheckAsync().ConfigureAwait(false);
+            }
+
+            if (EnvironmentReport == null || !EnvironmentReport.WingetAvailable)
+            {
+                SetupStatusMessage = null;
+                SetupErrorMessage = "O winget não está disponível neste computador. Use a opção Baixar pelo site oficial.";
+                NotifyStateChanged();
+                return;
+            }
+
+            CancelPendingSetupOperation();
+            _setupOpCts = new CancellationTokenSource();
+            var ct = _setupOpCts.Token;
+
+            ActiveSetupStep = SetupStepKind.Docker;
+            SetupErrorMessage = null;
+            SetupStatusMessage = "Baixando e instalando o Docker Desktop via winget... Pode ser solicitada permissão de administrador.";
+            NotifyStateChanged();
+
+            try
+            {
+                var res = await _desktopEnv.InstallDockerViaWingetAsync(null, ct).ConfigureAwait(false);
+                if (res.Success)
+                {
+                    SetupStatusMessage = res.HumanMessage;
+                }
+                else
+                {
+                    SetupStatusMessage = null;
+                    SetupErrorMessage = res.HumanMessage;
+                }
+            }
+            finally
+            {
+                ActiveSetupStep = null;
+                NotifyStateChanged();
+            }
+
+            await RefreshEnvironmentCheckAsync(default(CancellationToken), true).ConfigureAwait(false);
+        }
+
+        public void OpenDockerOfficialSite()
+        {
+            try
+            {
+                _desktopEnv.OpenDockerOfficialSite();
+                SetupErrorMessage = null;
+                SetupStatusMessage = "Site oficial do Docker aberto no navegador. Após concluir o download e a instalação, clique em Verificar novamente.";
+            }
+            catch
+            {
+                SetupStatusMessage = null;
+                SetupErrorMessage = "Não foi possível abrir o navegador automaticamente. Acesse " + DesktopEnvironmentService.DockerOfficialDownloadUrl + " para baixar o Docker Desktop.";
+            }
+            NotifyStateChanged();
+        }
+
+        public async Task RunAllSetupConfirmedAsync()
+        {
+            if (ActiveSetupStep.HasValue || IsCheckingEnvironment) return;
+
+            if (EnvironmentReport == null)
+            {
+                await RefreshEnvironmentCheckAsync().ConfigureAwait(false);
+            }
+
+            var report = EnvironmentReport;
+            if (report == null) return;
+            if (report.IsReadyToAdvance)
+            {
+                IsSetupCompleteAwaitingReboot = true;
+                SetupErrorMessage = null;
+                SetupStatusMessage = "Tudo pronto! Reinicie o computador para concluir a ativação do WSL e do Docker Desktop.";
+                NotifyStateChanged();
+                return;
+            }
+
+            CancelPendingSetupOperation();
+            _setupOpCts = new CancellationTokenSource();
+            var ct = _setupOpCts.Token;
+
+            SetupErrorMessage = null;
+            bool failed = false;
+            NotifyStateChanged();
+
+            try
+            {
+                // Step 1: WSL first
+                if (!report.IsWslReady)
+                {
+                    ActiveSetupStep = SetupStepKind.Wsl;
+                    SetupStatusMessage = "Etapa 1/2: Instalando o WSL no Windows...";
+                    NotifyStateChanged();
+
+                    var wslRes = await _desktopEnv.InstallWslAsync(null, ct).ConfigureAwait(false);
+                    if (!wslRes.Success)
+                    {
+                        SetupStatusMessage = null;
+                        SetupErrorMessage = wslRes.HumanMessage;
+                        failed = true;
+                    }
+                }
+
+                // Step 2: Docker Desktop via winget
+                if (!failed && !report.IsDockerInstalled)
+                {
+                    if (!report.WingetAvailable)
+                    {
+                        SetupStatusMessage = null;
+                        SetupErrorMessage = "O winget não está disponível para instalar o Docker Desktop automaticamente. Use a opção Baixar pelo site oficial.";
+                        failed = true;
+                    }
+                    else
+                    {
+                        ActiveSetupStep = SetupStepKind.Docker;
+                        SetupStatusMessage = "Etapa 2/2: Baixando e instalando o Docker Desktop via winget...";
+                        NotifyStateChanged();
+
+                        var dockerRes = await _desktopEnv.InstallDockerViaWingetAsync(null, ct).ConfigureAwait(false);
+                        if (!dockerRes.Success)
+                        {
+                            SetupStatusMessage = null;
+                            SetupErrorMessage = dockerRes.HumanMessage;
+                            failed = true;
+                        }
+                    }
+                }
+
+                if (!failed)
+                {
+                    SetupStatusMessage = "Instalações concluídas. Caso o WSL ou o Docker precisem finalizar a ativação no Windows, reinicie o computador uma vez e abra o Aukai novamente.";
+                }
+            }
+            finally
+            {
+                ActiveSetupStep = null;
+                NotifyStateChanged();
+            }
+
+            await RefreshEnvironmentCheckAsync(default(CancellationToken), true).ConfigureAwait(false);
+        }
+
+        public void CancelPendingSetupOperation()
+        {
+            if (_setupOpCts != null)
+            {
+                try { _setupOpCts.Cancel(); } catch { }
+                _setupOpCts.Dispose();
+                _setupOpCts = null;
+            }
+        }
+
+        public async Task RebootComputerAsync(CancellationToken ct = default(CancellationToken))
+        {
+            SetupErrorMessage = null;
+            SetupStatusMessage = "Reiniciando o computador...";
+            NotifyStateChanged();
+
+            var res = await _desktopEnv.RebootComputerAsync(ct).ConfigureAwait(false);
+            if (!res.Success)
+            {
+                SetupStatusMessage = null;
+                SetupErrorMessage = res.HumanMessage;
+                NotifyStateChanged();
+            }
         }
 
         public async Task StartupAsync(CancellationToken ct = default(CancellationToken))
@@ -426,6 +751,7 @@ namespace AukaiWindowsCore
         public async Task ShutdownAsync()
         {
             CancelPendingLocalOperation();
+            CancelPendingSetupOperation();
             await CloseActiveSessionAsync().ConfigureAwait(false);
             Status = ConnectionStatus.Disconnected;
         }
