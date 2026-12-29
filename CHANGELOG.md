@@ -6,6 +6,11 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-29
+
+### Fixed
+- Renderização do avatar circular `a_` no cabeçalho WinUI 3 após sair do onboarding: substituído `Ellipse` + `ImageBrush` por `Border` circular com `Image` carregado via `BitmapImage.SetSource` e atualizado ao exibir o cabeçalho e alternar temas Claro/Escuro.
+
 ## [0.3.1] - 2026-12-29
 
 ### Fixed
