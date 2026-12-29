@@ -15,9 +15,18 @@ namespace AukaiCoreTests
     internal class FakeProcessRunner : IProcessRunner
     {
         public bool DockerExeExists = true;
+        public bool DockerCliExists = false;
         public int DockerInfoFailsRemaining = 0;
+        public bool WslReady = true;
+        public bool WingetAvailable = true;
+        public bool WslInstallShouldFail = false;
+        public bool DockerWingetInstallShouldFail = false;
+        public bool RebootShouldFail = false;
+        public int WslInstallDelayMs = 0;
+        public int DockerInstallDelayMs = 0;
         public bool ComposeUpShouldFail = false;
         public bool LaunchedDockerDesktop = false;
+        public List<string> LaunchedTargets = new List<string>();
         public List<string> InvokedCommands = new List<string>();
         public Action OnComposeUpSuccess;
 
@@ -38,22 +47,84 @@ namespace AukaiCoreTests
 
         public void LaunchDetached(string filePath)
         {
-            LaunchedDockerDesktop = true;
+            LaunchedTargets.Add(filePath);
+            if (filePath != null && filePath.EndsWith("Docker Desktop.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                LaunchedDockerDesktop = true;
+            }
         }
 
-        public Task<ProcessResult> RunAsync(string fileName, string arguments, string workingDirectory, Action<string> onLine, CancellationToken ct)
+        public async Task<ProcessResult> RunAsync(string fileName, string arguments, string workingDirectory, Action<string> onLine, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             InvokedCommands.Add(fileName + " " + arguments);
+
+            if (fileName == "wsl" && arguments.StartsWith("--status", StringComparison.OrdinalIgnoreCase))
+            {
+                return WslReady
+                    ? new ProcessResult { ExitCode = 0, Output = "Default Distribution: Ubuntu\r\nDefault Version: 2\r\n" }
+                    : new ProcessResult { ExitCode = 1, Output = "WSL is not installed\r\n" };
+            }
+
+            if (fileName == "wsl" && arguments.StartsWith("--install", StringComparison.OrdinalIgnoreCase))
+            {
+                if (WslInstallDelayMs > 0)
+                {
+                    await Task.Delay(WslInstallDelayMs, ct).ConfigureAwait(false);
+                }
+                onLine?.Invoke("Instalando: Subsistema do Windows para Linux");
+                if (WslInstallShouldFail)
+                {
+                    return new ProcessResult { ExitCode = 1, Output = "Instalando...\r\nAccess denied by UAC\r\n" };
+                }
+                WslReady = true;
+                return new ProcessResult { ExitCode = 0, Output = "A operacao foi concluida com exito.\r\n" };
+            }
+
+            if (fileName == "winget" && arguments.StartsWith("--version", StringComparison.OrdinalIgnoreCase))
+            {
+                return WingetAvailable
+                    ? new ProcessResult { ExitCode = 0, Output = "v1.10.340\r\n" }
+                    : new ProcessResult { ExitCode = -1, Output = "winget not found\r\n" };
+            }
+
+            if (fileName == "winget" && arguments.StartsWith("install", StringComparison.OrdinalIgnoreCase))
+            {
+                if (DockerInstallDelayMs > 0)
+                {
+                    await Task.Delay(DockerInstallDelayMs, ct).ConfigureAwait(false);
+                }
+                onLine?.Invoke("Installing Docker.DockerDesktop");
+                if (DockerWingetInstallShouldFail)
+                {
+                    return new ProcessResult { ExitCode = 1, Output = "Downloading...\r\nInstaller failed with code 1603\r\n" };
+                }
+                DockerExeExists = true;
+                return new ProcessResult { ExitCode = 0, Output = "Successfully installed\r\n" };
+            }
+
+            if (fileName == "shutdown" && arguments.Contains("/r"))
+            {
+                return RebootShouldFail
+                    ? new ProcessResult { ExitCode = 1, Output = "shutdown denied" }
+                    : new ProcessResult { ExitCode = 0, Output = string.Empty };
+            }
 
             if (fileName == "docker" && arguments.StartsWith("info", StringComparison.OrdinalIgnoreCase))
             {
                 if (DockerInfoFailsRemaining > 0)
                 {
                     DockerInfoFailsRemaining--;
-                    return Task.FromResult(new ProcessResult { ExitCode = 1, Output = "daemon not running" });
+                    return new ProcessResult { ExitCode = 1, Output = "daemon not running" };
                 }
-                return Task.FromResult(new ProcessResult { ExitCode = 0, Output = "29.10.2" });
+                return new ProcessResult { ExitCode = 0, Output = "29.10.2" };
+            }
+
+            if (fileName == "docker" && arguments.StartsWith("--version", StringComparison.OrdinalIgnoreCase))
+            {
+                return DockerCliExists
+                    ? new ProcessResult { ExitCode = 0, Output = "Docker version 29.10.2" }
+                    : new ProcessResult { ExitCode = -1, Output = "docker not found" };
             }
 
             if (fileName == "docker" && arguments.Contains("compose"))
@@ -61,13 +132,13 @@ namespace AukaiCoreTests
                 onLine?.Invoke("Container aukai-1 Starting");
                 if (ComposeUpShouldFail)
                 {
-                    return Task.FromResult(new ProcessResult { ExitCode = 1, Output = "compose error" });
+                    return new ProcessResult { ExitCode = 1, Output = "compose error" };
                 }
                 OnComposeUpSuccess?.Invoke();
-                return Task.FromResult(new ProcessResult { ExitCode = 0, Output = "Container aukai-1 Started" });
+                return new ProcessResult { ExitCode = 0, Output = "Container aukai-1 Started" };
             }
 
-            return Task.FromResult(new ProcessResult { ExitCode = 0, Output = "ok" });
+            return new ProcessResult { ExitCode = 0, Output = "ok" };
         }
     }
 
@@ -445,6 +516,7 @@ namespace AukaiCoreTests
             await TestScenario6MultipleAssistantsAsync();
             await TestScenario7And8And9And10DailyChatOfflineAndRestartAsync();
             await TestScenario11And12ConcurrentInterfacesAndGracefulShutdownAsync();
+            await TestDesktopOnboardingScenariosAsync();
 
             Console.WriteLine($"\nResultado AukaiCore.Tests: {_passed} passou, {_failed} falhou.");
             return _failed == 0 ? 0 : 1;
@@ -707,6 +779,238 @@ namespace AukaiCoreTests
             }
             if (File.Exists(tmpPrefs1)) File.Delete(tmpPrefs1);
             if (File.Exists(tmpPrefs2)) File.Delete(tmpPrefs2);
+        }
+
+        private static async Task TestDesktopOnboardingScenariosAsync()
+        {
+            var tmpPrefs = Path.Combine(Path.GetTempPath(), "aukai-onb-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                // Desktop Onboarding Scenario 1: Local container already running -> offers explicit connect WITHOUT auto-connecting
+                using (var runtimeClient = new RuntimeClient())
+                using (var localSrv = new InMemoryMockRuntimeServer { Authenticated = true })
+                {
+                    var runner = new FakeProcessRunner();
+                    var localEnv = new LocalEnvironmentManager(runner, runtimeClient, port: localSrv.Port);
+                    var desktopEnv = new DesktopEnvironmentService(runner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.StartOnboardingAsync();
+                    Assert(ctrl.CurrentScreen == AppScreenState.Onboarding && ctrl.LocalOnboardingEndpoint != null && ctrl.Status == ConnectionStatus.Disconnected,
+                        "Desktop Onboarding Scenario 1: identifica container local sem conectar automaticamente");
+
+                    await ctrl.ConnectToLocalOnboardingAsync();
+                    Assert(ctrl.CurrentScreen == AppScreenState.Chat && ctrl.Status == ConnectionStatus.Online,
+                        "Desktop Onboarding Scenario 1: conecta ao ambiente local apenas apos clique explicito");
+                    await ctrl.ShutdownAsync();
+                }
+
+                // Desktop Onboarding Scenario 2 & 3 & 4 & 5: No local container -> New Environment Setup -> Manual step-by-step
+                using (var runtimeClient = new RuntimeClient())
+                {
+                    var runner = new FakeProcessRunner
+                    {
+                        WslReady = false,
+                        DockerExeExists = false,
+                        DockerInfoFailsRemaining = 10,
+                        WingetAvailable = true
+                    };
+                    var localEnv = new LocalEnvironmentManager(runner, runtimeClient, port: 59992);
+                    var desktopEnv = new DesktopEnvironmentService(runner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.StartOnboardingAsync();
+                    Assert(ctrl.CurrentScreen == AppScreenState.Onboarding && ctrl.LocalOnboardingEndpoint == null && runner.InvokedCommands.Count == 0,
+                        "Desktop Onboarding Scenario 2: sem container local exibe onboarding sem disparar instalacoes");
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    Assert(ctrl.CurrentScreen == AppScreenState.NewEnvironmentSetup
+                        && ctrl.EnvironmentReport != null
+                        && ctrl.EnvironmentReport.WslStatus == RuntimeCheckStatus.Missing
+                        && ctrl.EnvironmentReport.DockerStatus == RuntimeCheckStatus.Missing
+                        && ctrl.EnvironmentReport.WingetAvailable
+                        && ctrl.EnvironmentReport.WingetDetail.Contains("v1.10.340")
+                        && ctrl.EnvironmentReport.HasExecutablePendingSteps
+                        && !ctrl.EnvironmentReport.IsReadyToAdvance,
+                        "Desktop Onboarding Scenario 3: diagnostica WSL/Docker ausentes e preserva versao winget com CRLF");
+
+                    // Scenario 4: Clicking only WSL runs ONLY WSL (never auto-triggers Docker and never tells user to reboot mid-flow)
+                    runner.InvokedCommands.Clear();
+                    await ctrl.RunWslInstallAsync();
+                    Assert(runner.InvokedCommands.Exists(c => c.StartsWith("wsl --install"))
+                        && !runner.InvokedCommands.Exists(c => c.StartsWith("winget install")),
+                        "Desktop Onboarding Scenario 4: executar WSL roda apenas WSL sem disparar Docker automaticamente");
+                    Assert(!string.IsNullOrEmpty(ctrl.SetupStatusMessage) && !ctrl.SetupStatusMessage.Contains("reinicie"),
+                        "Desktop Onboarding Scenario 4: conclusao do WSL nao exige reinicializacao no meio do fluxo");
+
+                    // Scenario 5a: Official Docker website
+                    ctrl.OpenDockerOfficialSite();
+                    Assert(runner.LaunchedTargets.Contains(DesktopEnvironmentService.DockerOfficialDownloadUrl),
+                        "Desktop Onboarding Scenario 5: botao do site oficial abre pagina oficial do Docker");
+
+                    // Scenario 5b & 8: Install Docker via winget -> becomes ready -> preserves state on Voltar -> RebootComputer
+                    runner.InvokedCommands.Clear();
+                    await ctrl.RunDockerWingetInstallAsync();
+                    Assert(runner.InvokedCommands.Exists(c => c.Contains("Docker.DockerDesktop")),
+                        "Desktop Onboarding Scenario 5: instalar via winget aciona Docker.DockerDesktop");
+                    Assert(ctrl.IsSetupCompleteAwaitingReboot && ctrl.EnvironmentReport.IsReadyToAdvance,
+                        "Desktop Onboarding Scenario 8: reconhece ambiente pronto e trava aguardando reinicio");
+
+                    // Navigate back to Onboarding and return -> state must be preserved without re-running check commands
+                    runner.InvokedCommands.Clear();
+                    await ctrl.StartOnboardingAsync();
+                    Assert(ctrl.CurrentScreen == AppScreenState.Onboarding && ctrl.IsSetupCompleteAwaitingReboot,
+                        "Desktop Onboarding Scenario 8: Voltar para onboarding preserva estado concluido");
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    Assert(ctrl.CurrentScreen == AppScreenState.NewEnvironmentSetup
+                        && ctrl.IsSetupCompleteAwaitingReboot
+                        && runner.InvokedCommands.Count == 0,
+                        "Desktop Onboarding Scenario 8: retornar a tela de configuracao mantem estado sem reverificar");
+
+                    await ctrl.RefreshEnvironmentCheckAsync();
+                    Assert(runner.InvokedCommands.Count == 0,
+                        "Desktop Onboarding Scenario 8: RefreshEnvironmentCheckAsync e no-op quando ja esta pronto aguardando reinicio");
+
+                    await ctrl.RebootComputerAsync();
+                    Assert(runner.InvokedCommands.Exists(c => c == "shutdown /r /t 0"),
+                        "Desktop Onboarding Scenario 8: acao explicita de reiniciar executa shutdown /r /t 0");
+                }
+
+                // Desktop Onboarding Scenario 8b: Manual external Docker install + RefreshEnvironmentCheckAsync -> ready
+                using (var runtimeClient = new RuntimeClient())
+                {
+                    var runner = new FakeProcessRunner
+                    {
+                        WslReady = true,
+                        DockerExeExists = false,
+                        DockerInfoFailsRemaining = 10,
+                        WingetAvailable = true
+                    };
+                    var localEnv = new LocalEnvironmentManager(runner, runtimeClient, port: 59996);
+                    var desktopEnv = new DesktopEnvironmentService(runner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    Assert(!ctrl.IsSetupCompleteAwaitingReboot && !ctrl.EnvironmentReport.IsDockerInstalled,
+                        "Desktop Onboarding Scenario 8b: Docker pendente antes de instalacao manual");
+
+                    // Simulate user installing Docker Desktop via official website then clicking Verificar novamente
+                    runner.DockerExeExists = true;
+                    await ctrl.RefreshEnvironmentCheckAsync();
+                    Assert(ctrl.IsSetupCompleteAwaitingReboot && ctrl.EnvironmentReport.IsReadyToAdvance,
+                        "Desktop Onboarding Scenario 8b: Verificar novamente detecta instalacao manual e habilita reinicio");
+                }
+
+                // Desktop Onboarding Scenario 6 & 7b: Partial failure in RunAll (WSL succeeds, Docker fails) still refreshes WSL to Ready AND preserves error
+                using (var runtimeClient = new RuntimeClient())
+                {
+                    var partialRunner = new FakeProcessRunner
+                    {
+                        WslReady = false,
+                        DockerExeExists = false,
+                        DockerInfoFailsRemaining = 10,
+                        WingetAvailable = true,
+                        DockerWingetInstallShouldFail = true
+                    };
+                    var localEnv = new LocalEnvironmentManager(partialRunner, runtimeClient, port: 59997);
+                    var desktopEnv = new DesktopEnvironmentService(partialRunner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    await ctrl.RunAllSetupConfirmedAsync();
+                    Assert(ctrl.EnvironmentReport.IsWslReady && !ctrl.EnvironmentReport.IsDockerInstalled,
+                        "Desktop Onboarding Scenario 6: falha parcial no Executar tudo atualiza WSL para Pronto no relatorio");
+                    Assert(!string.IsNullOrEmpty(ctrl.SetupErrorMessage) && ctrl.SetupErrorMessage.Contains("1603"),
+                        "Desktop Onboarding Scenario 7: falha parcial no Executar tudo preserva erro do Docker apos refresh");
+                }
+
+                // Desktop Onboarding Scenario 6: RunAll runs strictly WSL -> Docker in order and stops on WSL failure
+                using (var runtimeClient = new RuntimeClient())
+                {
+                    var runner = new FakeProcessRunner
+                    {
+                        WslReady = false,
+                        DockerExeExists = false,
+                        DockerInfoFailsRemaining = 10,
+                        WingetAvailable = true
+                    };
+                    var localEnv = new LocalEnvironmentManager(runner, runtimeClient, port: 59993);
+                    var desktopEnv = new DesktopEnvironmentService(runner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    runner.InvokedCommands.Clear();
+                    await ctrl.RunAllSetupConfirmedAsync();
+                    int wslIdx = runner.InvokedCommands.FindIndex(c => c.StartsWith("wsl --install"));
+                    int dockerIdx = runner.InvokedCommands.FindIndex(c => c.StartsWith("winget install"));
+                    Assert(wslIdx >= 0 && dockerIdx > wslIdx && ctrl.IsSetupCompleteAwaitingReboot,
+                        "Desktop Onboarding Scenario 6: Executar tudo roda WSL antes de Docker Desktop na ordem correta");
+                }
+
+                // Desktop Onboarding Scenario 6b & 7: WSL failure stops RunAll, error message is preserved after refresh, and winget unavailable handled cleanly
+                using (var runtimeClient = new RuntimeClient())
+                {
+                    var failRunner = new FakeProcessRunner
+                    {
+                        WslReady = false,
+                        WslInstallShouldFail = true,
+                        DockerExeExists = false,
+                        DockerInfoFailsRemaining = 10,
+                        WingetAvailable = false
+                    };
+                    var localEnv = new LocalEnvironmentManager(failRunner, runtimeClient, port: 59994);
+                    var desktopEnv = new DesktopEnvironmentService(failRunner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    failRunner.InvokedCommands.Clear();
+                    await ctrl.RunAllSetupConfirmedAsync();
+                    Assert(!failRunner.InvokedCommands.Exists(c => c.StartsWith("winget install")),
+                        "Desktop Onboarding Scenario 6: falha no WSL interrompe Executar tudo sem tentar Docker");
+                    Assert(!string.IsNullOrEmpty(ctrl.SetupErrorMessage) && ctrl.SetupErrorMessage.Contains("Access denied"),
+                        "Desktop Onboarding Scenario 7: erro da etapa e preservado apos refresh automatico do ambiente");
+
+                    await ctrl.RunDockerWingetInstallAsync();
+                    Assert(!string.IsNullOrEmpty(ctrl.SetupErrorMessage) && ctrl.SetupErrorMessage.Contains("winget"),
+                        "Desktop Onboarding Scenario 7: winget indisponivel informa erro claro mantendo site oficial disponivel");
+                }
+
+                // Desktop Onboarding Scenario 6c: Cancellation during install stops cleanly
+                using (var runtimeClient = new RuntimeClient())
+                {
+                    var slowRunner = new FakeProcessRunner
+                    {
+                        WslReady = false,
+                        WslInstallDelayMs = 2000,
+                        DockerExeExists = false,
+                        DockerInfoFailsRemaining = 10,
+                        WingetAvailable = true
+                    };
+                    var localEnv = new LocalEnvironmentManager(slowRunner, runtimeClient, port: 59995);
+                    var desktopEnv = new DesktopEnvironmentService(slowRunner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    var installTask = ctrl.RunWslInstallAsync();
+                    await Task.Delay(80);
+                    ctrl.CancelPendingSetupOperation();
+                    await installTask;
+                    Assert(!string.IsNullOrEmpty(ctrl.SetupErrorMessage) && ctrl.SetupErrorMessage.Contains("cancelada"),
+                        "Desktop Onboarding Scenario 7: cancelamento durante instalacao do WSL encerra limpo com feedback");
+                }
+            }
+            finally
+            {
+                if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+            }
         }
     }
 }
