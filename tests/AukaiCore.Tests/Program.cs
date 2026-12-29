@@ -905,6 +905,33 @@ namespace AukaiCoreTests
                         "Desktop Onboarding Scenario 8b: Verificar novamente detecta instalacao manual e habilita reinicio");
                 }
 
+                // Desktop Onboarding Scenario 8c: Machine ALREADY has WSL + Docker ready -> NEVER asks for reboot, creates new assistant directly
+                using (var runtimeClient = new RuntimeClient())
+                using (var localSrv = new InMemoryMockRuntimeServer { IsOnline = false, Authenticated = true })
+                {
+                    var readyRunner = new FakeProcessRunner
+                    {
+                        WslReady = true,
+                        DockerExeExists = true,
+                        DockerInfoFailsRemaining = 0,
+                        WingetAvailable = true,
+                        OnComposeUpSuccess = () => localSrv.IsOnline = true
+                    };
+                    var localEnv = new LocalEnvironmentManager(readyRunner, runtimeClient, runtimeDir: "C:\\fake\\aukai-runtime", port: localSrv.Port);
+                    var desktopEnv = new DesktopEnvironmentService(readyRunner);
+                    var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                    var ctrl = new AppController(new PreferencesStore(tmpPrefs), runtimeClient, discovery, localEnv, null, desktopEnv);
+
+                    await ctrl.OpenNewEnvironmentSetupAsync();
+                    Assert(!ctrl.IsSetupCompleteAwaitingReboot && ctrl.EnvironmentReport.IsReadyToAdvance,
+                        "Desktop Onboarding Scenario 8c: maquina ja com WSL e Docker prontos nao exige reinicio");
+
+                    await ctrl.CreateLocalAssistantFromSetupAsync();
+                    Assert(ctrl.CurrentScreen == AppScreenState.Chat && ctrl.Status == ConnectionStatus.Online,
+                        "Desktop Onboarding Scenario 8c: Criar novo assistente prepara container local e conecta");
+                    await ctrl.ShutdownAsync();
+                }
+
                 // Desktop Onboarding Scenario 6 & 7b: Partial failure in RunAll (WSL succeeds, Docker fails) still refreshes WSL to Ready AND preserves error
                 using (var runtimeClient = new RuntimeClient())
                 {

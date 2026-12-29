@@ -51,9 +51,9 @@ O objetivo desta especificação é definir o **fluxo de onboarding** do app des
   - Caso o **`winget`** não esteja disponível no ambiente, o fluxo informa essa limitação com clareza e mantém o caminho pelo **site oficial** disponível.
 - **`[BR-05]` Execução Completa ("Executar tudo") com Confirmação:** O fluxo oferece a opção de executar todas as etapas pendentes na ordem correta (**WSL** → **Docker Desktop**), porém **sempre** exige confirmação prévia do usuário com aviso explícito de que vários pacotes serão baixados (ex.: *"Tem certeza que deseja executar tudo? Vários pacotes serão baixados."*). Se o usuário cancelar a confirmação, nada é executado.
 - **`[BR-06]` Andamento, Cancelamento e Falhas Recuperáveis:** Durante qualquer instalação (individual ou completa), o fluxo informa o andamento em linguagem clara, permite **cancelar** e, em caso de falha ou recusa de permissão do sistema, explica o ocorrido sem travar e permite tentar novamente ou recorrer ao download manual pelo site oficial.
-- **`[BR-07]` Revalidação, Preservação de Estado e Reinicialização Explícita:** Enquanto ainda houver dependências pendentes, o usuário pode revalidar o ambiente sem reiniciar o aplicativo. Assim que todas as runtimes necessárias estiverem instaladas e prontas:
-  - o fluxo marca a configuração como concluída, desabilita novas verificações desnecessárias e disponibiliza a ação explícita para **reiniciar o computador** (com confirmação prévia);
-  - se o usuário voltar para a tela inicial de onboarding e retornar à tela de configuração antes de reiniciar, o estado concluído é preservado até que o reinício seja acionado.
+- **`[BR-07]` Revalidação, Preservação de Estado e Próximo Passo (Reiniciar vs. Criar Assistente):** Enquanto ainda houver dependências pendentes, o usuário pode revalidar o ambiente sem reiniciar o aplicativo. Quando todas as runtimes necessárias estiverem prontas:
+  - **se houve instalação de dependências nesta sessão:** o fluxo marca a configuração como concluída, desabilita novas verificações desnecessárias, disponibiliza a ação explícita para **reiniciar o computador** (com confirmação prévia) e preserva esse estado se o usuário voltar à tela inicial e retornar antes de reiniciar;
+  - **se o computador já possuía WSL e Docker prontos sem precisar instalar nesta sessão:** o fluxo não exige reinicialização e disponibiliza a ação explícita para **criar o novo assistente** diretamente.
 
 ## 4. Non-Functional Requirements and Constraints
 
