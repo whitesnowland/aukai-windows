@@ -48,11 +48,20 @@ namespace AukaiWindowsCore
             return Task.Run(delegate
             {
                 var output = new StringBuilder();
+                var safeWorkDir = workingDirectory;
+                if (string.IsNullOrWhiteSpace(safeWorkDir))
+                {
+                    var curDir = Environment.CurrentDirectory;
+                    safeWorkDir = (!string.IsNullOrEmpty(curDir) && !curDir.StartsWith(@"\\", StringComparison.Ordinal))
+                        ? curDir
+                        : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                }
+
                 var psi = new ProcessStartInfo
                 {
                     FileName = fileName,
                     Arguments = arguments ?? string.Empty,
-                    WorkingDirectory = string.IsNullOrEmpty(workingDirectory) ? Environment.CurrentDirectory : workingDirectory,
+                    WorkingDirectory = safeWorkDir,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
@@ -383,6 +392,16 @@ namespace AukaiWindowsCore
                     Success = false,
                     Cancelled = true,
                     HumanError = "Operação cancelada pelo usuário.",
+                    TechnicalDetails = techLog.ToString()
+                };
+            }
+            catch (Exception ex)
+            {
+                techLog.AppendLine(ex.ToString());
+                return new LocalEnvResult
+                {
+                    Success = false,
+                    HumanError = "Ocorreu um erro ao preparar o ambiente local. Verifique se o computador precisa ser reiniciado após instalar o WSL/Docker e tente novamente.",
                     TechnicalDetails = techLog.ToString()
                 };
             }
