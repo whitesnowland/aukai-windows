@@ -456,10 +456,10 @@ namespace AukaiWindowsApp
             ToolTipService.SetToolTip(scanNetworkBtn, "A busca de assistentes na rede privada será disponibilizada em uma próxima etapa.");
             panel.Children.Add(scanNetworkBtn);
 
-            // 3. Configurar um novo ambiente
+            // 3. Configurar um novo assistente
             var setupNewBtn = localEp == null
-                ? CreateAccentButton("Configurar um novo ambiente")
-                : new Button { Content = "Configurar um novo ambiente" };
+                ? CreateAccentButton("Configurar um novo assistente")
+                : new Button { Content = "Configurar um novo assistente" };
             setupNewBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
             setupNewBtn.Click += async (_, __) => await _controller.OpenNewEnvironmentSetupAsync();
             panel.Children.Add(setupNewBtn);
@@ -477,7 +477,8 @@ namespace AukaiWindowsApp
             var checking = _controller.IsCheckingEnvironment;
             var activeStep = _controller.ActiveSetupStep;
             var isBusy = checking || activeStep.HasValue;
-            var isAllReady = _controller.IsSetupCompleteAwaitingReboot || (report != null && report.IsReadyToAdvance);
+            var awaitingReboot = _controller.IsSetupCompleteAwaitingReboot;
+            var isEnvReady = report != null && report.IsReadyToAdvance;
 
             // Botão superior: "Executar tudo" ocioso -> "Cancelar <tarefa>" durante a execução
             Button topActionBtn;
@@ -621,7 +622,7 @@ namespace AukaiWindowsApp
                 }
             }
 
-            // Ações explícitas de navegação / revalidação / reinicialização
+            // Ações explícitas de navegação / revalidação / ação principal (Criar novo assistente ou Reiniciar após instalação)
             var footerRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
 
             var backBtn = new Button
@@ -635,21 +636,35 @@ namespace AukaiWindowsApp
             var recheckBtn = new Button
             {
                 Content = "Verificar novamente",
-                IsEnabled = !isBusy && !isAllReady
+                IsEnabled = !isBusy && !awaitingReboot && !isEnvReady
             };
             recheckBtn.Click += async (_, __) => await _controller.RefreshEnvironmentCheckAsync();
             footerRow.Children.Add(recheckBtn);
 
-            var rebootBtn = CreateAccentButton("Reiniciar computador");
-            rebootBtn.IsEnabled = !isBusy && isAllReady;
-            rebootBtn.Click += async (_, __) => await ConfirmAndRebootComputerAsync();
-            footerRow.Children.Add(rebootBtn);
+            if (awaitingReboot)
+            {
+                var rebootBtn = CreateAccentButton("Reiniciar computador");
+                rebootBtn.IsEnabled = !isBusy;
+                rebootBtn.Click += async (_, __) => await ConfirmAndRebootComputerAsync();
+                footerRow.Children.Add(rebootBtn);
+            }
+            else
+            {
+                var createBtn = CreateAccentButton("Criar novo assistente");
+                createBtn.IsEnabled = !isBusy && isEnvReady;
+                createBtn.Click += async (_, __) =>
+                {
+                    _liveTechLog.Clear();
+                    await _controller.CreateLocalAssistantFromSetupAsync();
+                };
+                footerRow.Children.Add(createBtn);
+            }
 
             panel.Children.Add(footerRow);
 
             return BuildCenteredCard(
-                "Configurar um novo ambiente",
-                "Instale os pré-requisitos na ordem abaixo ou clique em Executar tudo para rodar as etapas pendentes em sequência.",
+                "Configurar um novo assistente",
+                "Verificamos se seu computador já possui os pré-requisitos para criar o assistente local.",
                 panel);
         }
 

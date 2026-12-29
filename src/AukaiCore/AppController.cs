@@ -19,6 +19,7 @@ namespace AukaiWindowsCore
         private CancellationTokenSource _localOpCts;
         private CancellationTokenSource _setupOpCts;
         private Func<Task> _lastRetryAction;
+        private bool _sawMissingPrerequisiteInSession;
 
         public AppScreenState CurrentScreen { get; private set; }
         public ConnectionStatus Status { get; private set; }
@@ -155,11 +156,21 @@ namespace AukaiWindowsCore
             {
                 var report = await _desktopEnv.CheckEnvironmentAsync(ct).ConfigureAwait(false);
                 EnvironmentReport = report;
-                if (report.IsReadyToAdvance)
+                if (!report.IsReadyToAdvance)
+                {
+                    _sawMissingPrerequisiteInSession = true;
+                }
+                else if (_sawMissingPrerequisiteInSession)
                 {
                     IsSetupCompleteAwaitingReboot = true;
                     SetupErrorMessage = null;
                     SetupStatusMessage = "Tudo pronto! Reinicie o computador para concluir a ativação do WSL e do Docker Desktop.";
+                }
+                else
+                {
+                    IsSetupCompleteAwaitingReboot = false;
+                    SetupErrorMessage = null;
+                    SetupStatusMessage = "Seu computador já tem WSL e Docker prontos. Clique em Criar novo assistente para continuar.";
                 }
             }
             catch (Exception ex)
@@ -285,9 +296,16 @@ namespace AukaiWindowsCore
             if (report == null) return;
             if (report.IsReadyToAdvance)
             {
-                IsSetupCompleteAwaitingReboot = true;
+                if (_sawMissingPrerequisiteInSession)
+                {
+                    IsSetupCompleteAwaitingReboot = true;
+                    SetupStatusMessage = "Tudo pronto! Reinicie o computador para concluir a ativação do WSL e do Docker Desktop.";
+                }
+                else
+                {
+                    SetupStatusMessage = "Seu computador já tem WSL e Docker prontos. Clique em Criar novo assistente para continuar.";
+                }
                 SetupErrorMessage = null;
-                SetupStatusMessage = "Tudo pronto! Reinicie o computador para concluir a ativação do WSL e do Docker Desktop.";
                 NotifyStateChanged();
                 return;
             }
@@ -365,6 +383,15 @@ namespace AukaiWindowsCore
                 _setupOpCts.Dispose();
                 _setupOpCts = null;
             }
+        }
+
+        public async Task CreateLocalAssistantFromSetupAsync()
+        {
+            if (IsSetupCompleteAwaitingReboot || EnvironmentReport == null || !EnvironmentReport.IsReadyToAdvance)
+            {
+                return;
+            }
+            await StartLocalAsync(false).ConfigureAwait(false);
         }
 
         public async Task RebootComputerAsync(CancellationToken ct = default(CancellationToken))
