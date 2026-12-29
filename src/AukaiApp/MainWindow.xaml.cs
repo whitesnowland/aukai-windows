@@ -69,7 +69,7 @@ namespace AukaiWindowsApp
             _controller.AssistantChunkReceived += chunk => DispatcherQueue.TryEnqueue(() => AppendStreamingChunk(chunk));
 
             Closed += OnWindowClosed;
-            _ = _controller.StartupAsync();
+            _ = _controller.StartOnboardingAsync();
         }
 
         private bool IsDarkAppTheme()
@@ -257,6 +257,10 @@ namespace AukaiWindowsApp
             menu.Items.Add(new MenuFlyoutItem { Text = $"{epName} ({statusLabel})", IsEnabled = false });
             menu.Items.Add(new MenuFlyoutSeparator());
 
+            var onboardingItem = new MenuFlyoutItem { Text = "Início / Onboarding" };
+            onboardingItem.Click += async (_, __) => await _controller.StartOnboardingAsync();
+            menu.Items.Add(onboardingItem);
+
             var switchItem = new MenuFlyoutItem { Text = "Trocar assistente / Re-escanear" };
             switchItem.Click += async (_, __) => await _controller.RescanAssistantsAsync();
             menu.Items.Add(switchItem);
@@ -332,8 +336,24 @@ namespace AukaiWindowsApp
         {
             UpdateHeaderTooltip();
 
+            bool hideBrandHeader = _controller.CurrentScreen == AppScreenState.Onboarding
+                || _controller.CurrentScreen == AppScreenState.NewEnvironmentSetup;
+            BrandHeaderStack.Visibility = hideBrandHeader ? Visibility.Collapsed : Visibility.Visible;
+            if (hideBrandHeader)
+            {
+                AppTitleBarDragArea.Height = 36;
+                AppTitleBarDragArea.Padding = new Thickness(0);
+            }
+            else
+            {
+                AppTitleBarDragArea.Height = double.NaN;
+                AppTitleBarDragArea.Padding = new Thickness(0, 24, 0, 10);
+            }
+
             BodyHost.Content = _controller.CurrentScreen switch
             {
+                AppScreenState.Onboarding => BuildOnboardingView(),
+                AppScreenState.NewEnvironmentSetup => BuildNewEnvironmentSetupView(),
                 AppScreenState.Discovering => BuildDiscoveringView(),
                 AppScreenState.WelcomeChoice => BuildWelcomeChoiceView(),
                 AppScreenState.RemoteSuggested => BuildRemoteSuggestedView(),
@@ -343,8 +363,453 @@ namespace AukaiWindowsApp
                 AppScreenState.LoginRequired => BuildLoginRequiredView(),
                 AppScreenState.Chat => BuildChatView(),
                 AppScreenState.Error => BuildErrorView(),
-                _ => BuildDiscoveringView()
+                _ => BuildOnboardingView()
             };
+        }
+
+        private UIElement BuildOnboardingView()
+        {
+            var panel = new StackPanel { Spacing = 12 };
+            var localEp = _controller.LocalOnboardingEndpoint;
+            var checking = _controller.IsCheckingLocalOnboarding;
+
+            // 1. Conectar ao assistente local (verificado sem conectar automaticamente)
+            var localCard = new Border
+            {
+                Background = GetInputBg(),
+                BorderBrush = GetCardBorder(),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(14, 12, 14, 12)
+            };
+            var localStack = new StackPanel { Spacing = 8 };
+
+            var localHeader = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            if (checking)
+            {
+                localHeader.Children.Add(new ProgressRing { IsActive = true, Width = 16, Height = 16 });
+                localHeader.Children.Add(new TextBlock
+                {
+                    Text = "Verificando se já existe um assistente local em execução...",
+                    FontSize = 13,
+                    Foreground = GetMutedBrush(),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            else if (localEp != null)
+            {
+                localHeader.Children.Add(new TextBlock
+                {
+                    Text = localEp.IsAuthenticated
+                        ? "● Assistente local encontrado (Pronto)"
+                        : "● Assistente local encontrado (Login necessário)",
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = localEp.IsAuthenticated ? OnlineBrush : WarnBrush
+                });
+            }
+            else
+            {
+                localHeader.Children.Add(new TextBlock
+                {
+                    Text = "Nenhum assistente local em execução encontrado.",
+                    FontSize = 13,
+                    Foreground = GetMutedBrush()
+                });
+            }
+            localStack.Children.Add(localHeader);
+
+            var localBtnRow = new Grid { ColumnSpacing = 8 };
+            localBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            localBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var connectLocalBtn = localEp != null
+                ? CreateAccentButton(localEp.IsAuthenticated ? "Conectar ao assistente local" : "Fazer Login no assistente local")
+                : new Button { Content = "Conectar ao assistente local" };
+            connectLocalBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            connectLocalBtn.IsEnabled = !checking && localEp != null;
+            connectLocalBtn.Click += async (_, __) => await _controller.ConnectToLocalOnboardingAsync();
+            Grid.SetColumn(connectLocalBtn, 0);
+            localBtnRow.Children.Add(connectLocalBtn);
+
+            var recheckLocalBtn = new Button
+            {
+                Content = "Verificar",
+                IsEnabled = !checking
+            };
+            ToolTipService.SetToolTip(recheckLocalBtn, "Verificar novamente se há um container local rodando");
+            recheckLocalBtn.Click += async (_, __) => await _controller.StartOnboardingAsync();
+            Grid.SetColumn(recheckLocalBtn, 1);
+            localBtnRow.Children.Add(recheckLocalBtn);
+
+            localStack.Children.Add(localBtnRow);
+            localCard.Child = localStack;
+            panel.Children.Add(localCard);
+
+            // 2. Procurar na rede (desabilitado nesta etapa)
+            var scanNetworkBtn = new Button
+            {
+                Content = "Procurar na rede (Em breve)",
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                IsEnabled = false
+            };
+            ToolTipService.SetToolTip(scanNetworkBtn, "A busca de assistentes na rede privada será disponibilizada em uma próxima etapa.");
+            panel.Children.Add(scanNetworkBtn);
+
+            // 3. Configurar um novo ambiente
+            var setupNewBtn = localEp == null
+                ? CreateAccentButton("Configurar um novo ambiente")
+                : new Button { Content = "Configurar um novo ambiente" };
+            setupNewBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            setupNewBtn.Click += async (_, __) => await _controller.OpenNewEnvironmentSetupAsync();
+            panel.Children.Add(setupNewBtn);
+
+            return BuildCenteredCard(
+                "Bem-vindo ao Aukai",
+                "Escolha como deseja começar. Nenhuma conexão ou instalação acontece sem a sua confirmação:",
+                panel);
+        }
+
+        private UIElement BuildNewEnvironmentSetupView()
+        {
+            var panel = new StackPanel { Spacing = 12 };
+            var report = _controller.EnvironmentReport;
+            var checking = _controller.IsCheckingEnvironment;
+            var activeStep = _controller.ActiveSetupStep;
+            var isBusy = checking || activeStep.HasValue;
+            var isAllReady = _controller.IsSetupCompleteAwaitingReboot || (report != null && report.IsReadyToAdvance);
+
+            // Botão superior: "Executar tudo" ocioso -> "Cancelar <tarefa>" durante a execução
+            Button topActionBtn;
+            if (activeStep.HasValue)
+            {
+                var taskLabel = activeStep == SetupStepKind.Wsl
+                    ? "instalação do WSL"
+                    : "instalação do Docker Desktop";
+                topActionBtn = new Button
+                {
+                    Content = "Cancelar " + taskLabel,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    IsEnabled = true
+                };
+                topActionBtn.Click += (_, __) => _controller.CancelPendingSetupOperation();
+            }
+            else
+            {
+                topActionBtn = CreateAccentButton("Executar tudo");
+                topActionBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+                topActionBtn.IsEnabled = !isBusy && report != null && report.HasExecutablePendingSteps;
+                topActionBtn.Click += async (_, __) => await ConfirmAndRunAllSetupAsync();
+            }
+            panel.Children.Add(topActionBtn);
+
+            if (checking && report == null)
+            {
+                var checkingRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+                checkingRow.Children.Add(new ProgressRing { IsActive = true, Width = 18, Height = 18 });
+                checkingRow.Children.Add(new TextBlock
+                {
+                    Text = "Verificando WSL, Docker Desktop e winget neste computador...",
+                    FontSize = 13,
+                    Foreground = GetMutedBrush(),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                panel.Children.Add(checkingRow);
+            }
+            else if (report != null)
+            {
+                // Etapa 1: WSL
+                var wslActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                if (!report.IsWslReady)
+                {
+                    var installWslBtn = new Button
+                    {
+                        Content = activeStep == SetupStepKind.Wsl ? "Instalando WSL..." : "Instalar WSL",
+                        IsEnabled = !isBusy
+                    };
+                    installWslBtn.Click += async (_, __) => await _controller.RunWslInstallAsync();
+                    wslActions.Children.Add(installWslBtn);
+                }
+
+                panel.Children.Add(BuildSetupStepCard(
+                    "1. WSL (Subsistema do Windows para Linux)",
+                    activeStep == SetupStepKind.Wsl ? RuntimeCheckStatus.Installing : report.WslStatus,
+                    report.IsWslReady
+                        ? report.WslDetail
+                        : "Pré-requisito do Docker Desktop no Windows. Ao clicar, o Windows instalará e habilitará o WSL.",
+                    wslActions));
+
+                // Etapa 2: Docker Desktop
+                var dockerActions = new StackPanel { Spacing = 8 };
+                if (!report.IsDockerInstalled)
+                {
+                    var dockerButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+
+                    var siteBtn = new Button
+                    {
+                        Content = "Baixar pelo site oficial",
+                        IsEnabled = !isBusy
+                    };
+                    ToolTipService.SetToolTip(siteBtn, "Abre o site oficial do Docker Desktop no navegador para download manual");
+                    siteBtn.Click += (_, __) => _controller.OpenDockerOfficialSite();
+                    dockerButtons.Children.Add(siteBtn);
+
+                    var wingetBtn = new Button
+                    {
+                        Content = activeStep == SetupStepKind.Docker ? "Instalando via winget..." : "Instalar via winget",
+                        IsEnabled = !isBusy && report.WingetAvailable
+                    };
+                    ToolTipService.SetToolTip(wingetBtn, "Baixa e instala o Docker Desktop usando o gerenciador oficial winget do Windows");
+                    wingetBtn.Click += async (_, __) => await _controller.RunDockerWingetInstallAsync();
+                    dockerButtons.Children.Add(wingetBtn);
+
+                    dockerActions.Children.Add(dockerButtons);
+
+                    if (!report.WingetAvailable)
+                    {
+                        dockerActions.Children.Add(new TextBlock
+                        {
+                            Text = report.WingetDetail,
+                            FontSize = 12,
+                            Foreground = WarnBrush,
+                            TextWrapping = TextWrapping.Wrap
+                        });
+                    }
+                }
+
+                panel.Children.Add(BuildSetupStepCard(
+                    "2. Docker Desktop",
+                    activeStep == SetupStepKind.Docker ? RuntimeCheckStatus.Installing : report.DockerStatus,
+                    report.IsDockerInstalled
+                        ? report.DockerDetail
+                        : "Necessário para rodar o assistente isolado neste computador. Escolha baixar pelo site oficial ou instalar via winget.",
+                    dockerActions));
+            }
+
+            if (activeStep.HasValue)
+            {
+                panel.Children.Add(new ProgressBar { IsIndeterminate = true });
+                panel.Children.Add(new TextBlock
+                {
+                    Text = _controller.SetupStatusMessage ?? "Executando etapa...",
+                    FontSize = 12.5,
+                    Foreground = GetPrimaryBrush(),
+                    TextWrapping = TextWrapping.Wrap
+                });
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(_controller.SetupErrorMessage))
+                {
+                    panel.Children.Add(new InfoBar
+                    {
+                        IsOpen = true,
+                        IsClosable = false,
+                        Severity = InfoBarSeverity.Error,
+                        Message = _controller.SetupErrorMessage
+                    });
+                }
+                else if (!string.IsNullOrWhiteSpace(_controller.SetupStatusMessage))
+                {
+                    panel.Children.Add(new InfoBar
+                    {
+                        IsOpen = true,
+                        IsClosable = false,
+                        Severity = InfoBarSeverity.Informational,
+                        Message = _controller.SetupStatusMessage
+                    });
+                }
+            }
+
+            // Ações explícitas de navegação / revalidação / reinicialização
+            var footerRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+
+            var backBtn = new Button
+            {
+                Content = "Voltar",
+                IsEnabled = !isBusy
+            };
+            backBtn.Click += async (_, __) => await _controller.StartOnboardingAsync();
+            footerRow.Children.Add(backBtn);
+
+            var recheckBtn = new Button
+            {
+                Content = "Verificar novamente",
+                IsEnabled = !isBusy && !isAllReady
+            };
+            recheckBtn.Click += async (_, __) => await _controller.RefreshEnvironmentCheckAsync();
+            footerRow.Children.Add(recheckBtn);
+
+            var rebootBtn = CreateAccentButton("Reiniciar computador");
+            rebootBtn.IsEnabled = !isBusy && isAllReady;
+            rebootBtn.Click += async (_, __) => await ConfirmAndRebootComputerAsync();
+            footerRow.Children.Add(rebootBtn);
+
+            panel.Children.Add(footerRow);
+
+            return BuildCenteredCard(
+                "Configurar um novo ambiente",
+                "Instale os pré-requisitos na ordem abaixo ou clique em Executar tudo para rodar as etapas pendentes em sequência.",
+                panel);
+        }
+
+        private Border BuildSetupStepCard(string title, RuntimeCheckStatus status, string description, UIElement actions)
+        {
+            var statusText = status switch
+            {
+                RuntimeCheckStatus.Ready => "Pronto",
+                RuntimeCheckStatus.Stopped => "Instalado (Parado)",
+                RuntimeCheckStatus.Missing => "Não instalado",
+                RuntimeCheckStatus.Installing => "Em andamento...",
+                RuntimeCheckStatus.Checking => "Verificando...",
+                RuntimeCheckStatus.Error => "Erro",
+                _ => "Desconhecido"
+            };
+            var statusBrush = status switch
+            {
+                RuntimeCheckStatus.Ready => OnlineBrush,
+                RuntimeCheckStatus.Stopped => OnlineBrush,
+                RuntimeCheckStatus.Installing => WarnBrush,
+                RuntimeCheckStatus.Error => ErrorBrush,
+                _ => WarnBrush
+            };
+
+            var stack = new StackPanel { Spacing = 6 };
+
+            var header = new Grid();
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var titleTb = new TextBlock
+            {
+                Text = title,
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = GetPrimaryBrush(),
+                TextWrapping = TextWrapping.Wrap
+            };
+            Grid.SetColumn(titleTb, 0);
+            header.Children.Add(titleTb);
+
+            var badgeTb = new TextBlock
+            {
+                Text = statusText,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = statusBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0)
+            };
+            Grid.SetColumn(badgeTb, 1);
+            header.Children.Add(badgeTb);
+
+            stack.Children.Add(header);
+
+            stack.Children.Add(new TextBlock
+            {
+                Text = description,
+                FontSize = 12.5,
+                Foreground = GetMutedBrush(),
+                TextWrapping = TextWrapping.Wrap
+            });
+
+            if (actions is Panel p && p.Children.Count > 0)
+            {
+                stack.Children.Add(actions);
+            }
+
+            return new Border
+            {
+                Background = GetInputBg(),
+                BorderBrush = GetCardBorder(),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(14, 12, 14, 12),
+                Child = stack
+            };
+        }
+
+        private async Task ConfirmAndRunAllSetupAsync()
+        {
+            var report = _controller.EnvironmentReport;
+            if (report == null) return;
+
+            var stepsSummary = new StringBuilder();
+            stepsSummary.AppendLine("Tem certeza que deseja executar tudo? Vários pacotes serão baixados.");
+            stepsSummary.AppendLine();
+            stepsSummary.Append("Etapas pendentes: ");
+            if (!report.IsWslReady && !report.IsDockerInstalled)
+            {
+                if (report.WingetAvailable)
+                {
+                    stepsSummary.Append("1. WSL → 2. Docker Desktop (via winget).");
+                }
+                else
+                {
+                    stepsSummary.Append("1. WSL (o Docker Desktop precisará ser baixado pelo site oficial, pois o winget não está disponível).");
+                }
+            }
+            else if (!report.IsWslReady)
+            {
+                stepsSummary.Append("1. WSL.");
+            }
+            else
+            {
+                stepsSummary.Append("2. Docker Desktop (via winget).");
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = "Executar tudo",
+                Content = stepsSummary.ToString(),
+                PrimaryButtonText = "Executar tudo",
+                CloseButtonText = "Cancelar",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Content.XamlRoot
+            };
+
+            ContentDialogResult result;
+            try
+            {
+                result = await dialog.ShowAsync();
+            }
+            catch
+            {
+                return;
+            }
+
+            if (result == ContentDialogResult.Primary)
+            {
+                await _controller.RunAllSetupConfirmedAsync();
+            }
+        }
+
+        private async Task ConfirmAndRebootComputerAsync()
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Reiniciar computador",
+                Content = "Deseja reiniciar o computador agora para finalizar a ativação do WSL e do Docker Desktop? Salve seus arquivos abertos antes de continuar.",
+                PrimaryButtonText = "Reiniciar agora",
+                CloseButtonText = "Cancelar",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Content.XamlRoot
+            };
+
+            ContentDialogResult result;
+            try
+            {
+                result = await dialog.ShowAsync();
+            }
+            catch
+            {
+                return;
+            }
+
+            if (result == ContentDialogResult.Primary)
+            {
+                await _controller.RebootComputerAsync();
+            }
         }
 
         private UIElement BuildDiscoveringView()
