@@ -128,6 +128,27 @@ namespace AukaiWindowsApp
             }
         }
 
+        private void UpdateAvatarImage(bool isDark)
+        {
+            var avatarPath = Path.Combine(AppContext.BaseDirectory, "Assets", isDark ? "aukai_black.png" : "aukai_white.png");
+            if (!File.Exists(avatarPath)) return;
+
+            try
+            {
+                var bmp = new BitmapImage { DecodePixelWidth = 136 };
+                using (var fs = File.OpenRead(avatarPath))
+                using (var ras = fs.AsRandomAccessStream())
+                {
+                    bmp.SetSource(ras);
+                }
+                AvatarImage.Source = bmp;
+            }
+            catch
+            {
+                AvatarImage.Source = new BitmapImage(new Uri(avatarPath));
+            }
+        }
+
         private void ApplyThemeAndIcons()
         {
             RootGrid.RequestedTheme = _themePreference;
@@ -146,11 +167,7 @@ namespace AukaiWindowsApp
 
             // Inside the UI: match the app's own theme (aukai_black for Dark, aukai_white for Light)
             var baseDir = AppContext.BaseDirectory;
-            var avatarPath = Path.Combine(baseDir, "Assets", isDark ? "aukai_black.png" : "aukai_white.png");
-            if (File.Exists(avatarPath))
-            {
-                AvatarImageBrush.ImageSource = new BitmapImage(new Uri(avatarPath));
-            }
+            UpdateAvatarImage(isDark);
 
             // On the Windows Taskbar: maximize CONTRAST against the Taskbar color!
             // Light taskbar -> black icon (aukai_black.ico); Dark taskbar -> white icon (aukai_white.ico)
@@ -348,6 +365,7 @@ namespace AukaiWindowsApp
             {
                 AppTitleBarDragArea.Height = double.NaN;
                 AppTitleBarDragArea.Padding = new Thickness(0, 24, 0, 10);
+                UpdateAvatarImage(IsDarkAppTheme());
             }
 
             BodyHost.Content = _controller.CurrentScreen switch
