@@ -6,6 +6,12 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+### Fixed
+- Condição do botão final em **Configurar um novo assistente**: **Reiniciar computador** agora aparece exclusivamente quando alguma dependência (WSL ou Docker Desktop) foi instalada na sessão atual; em máquinas que já possuem WSL e Docker prontos (inclusive após o reboot), exibe diretamente **Criar novo assistente** para preparar o container local (`desktop-onboarding`: `BR-07`).
+- Nomenclatura do onboarding ajustada para **Configurar um novo assistente** e cobertura BDD ampliada para 54 verificações automatizadas.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
