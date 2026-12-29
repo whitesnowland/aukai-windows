@@ -8,12 +8,16 @@ namespace AukaiWindowsCore
 {
     public class AppController
     {
+        public const int DefaultHistoryPageSize = 10;
+
         private readonly IPreferencesStore _prefsStore;
         private readonly IRuntimeClient _runtimeClient;
         private readonly IDiscoveryService _discoveryService;
         private readonly ILocalEnvironmentManager _localEnv;
         private readonly IDesktopEnvironmentService _desktopEnv;
         private readonly Func<IAcpSessionClient> _acpFactory;
+        private readonly object _historyLock = new object();
+        private readonly List<ChatMessage> _allHistoryMessages = new List<ChatMessage>();
 
         private IAcpSessionClient _activeSession;
         private CancellationTokenSource _localOpCts;
@@ -34,6 +38,16 @@ namespace AukaiWindowsCore
         public string SetupErrorMessage { get; private set; }
         public List<AssistantEndpoint> DiscoveredEndpoints { get; private set; }
         public List<ChatMessage> Messages { get; private set; }
+        public bool HasMoreHistory { get { lock (_historyLock) { return _allHistoryMessages.Count > Messages.Count; } } }
+        public int TotalHistoryCount { get { lock (_historyLock) { return _allHistoryMessages.Count; } } }
+
+        public List<ChatMessage> GetMessagesSnapshot()
+        {
+            lock (_historyLock)
+            {
+                return new List<ChatMessage>(Messages);
+            }
+        }
         public string ActiveLoginUrl { get; private set; }
         public string LastHumanError { get; private set; }
         public string LastTechnicalDetails { get; private set; }
@@ -70,7 +84,7 @@ namespace AukaiWindowsCore
             if (handler != null) handler();
         }
 
-        public async Task StartOnboardingAsync(CancellationToken ct = default(CancellationToken))
+        public async Task StartOnboardingAsync(CancellationToken ct = default(CancellationToken), bool forceOnboarding = false)
         {
             CancelPendingLocalOperation();
             CancelPendingSetupOperation();
@@ -83,6 +97,60 @@ namespace AukaiWindowsCore
                 SetupErrorMessage = null;
                 SetupStatusMessage = null;
             }
+
+            // BR-01 & BR-02: if user already saved a connection choice and did not explicitly force onboarding, reconnect directly
+            if (!forceOnboarding)
+            {
+                var prefs = _prefsStore.Load();
+                if (prefs != null && !string.IsNullOrWhiteSpace(prefs.DefaultBaseUrl))
+                {
+                    var origin = string.Equals(prefs.DefaultOrigin, RuntimeOrigin.PrivateNetwork.ToString(), StringComparison.OrdinalIgnoreCase)
+                        ? RuntimeOrigin.PrivateNetwork
+                        : RuntimeOrigin.Local;
+                    var displayName = string.IsNullOrWhiteSpace(prefs.DefaultDisplayName)
+                        ? (origin == RuntimeOrigin.Local ? "Aukai (Este computador)" : "Aukai")
+                        : prefs.DefaultDisplayName;
+
+                    CurrentScreen = AppScreenState.Discovering;
+                    Status = ConnectionStatus.Connecting;
+                    NotifyStateChanged();
+
+                    RuntimeHealth savedHealth = null;
+                    try
+                    {
+                        savedHealth = await _runtimeClient.CheckHealthAsync(
+                            prefs.DefaultBaseUrl,
+                            DiscoveryService.DefaultScanTimeout,
+                            ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        savedHealth = null;
+                    }
+
+                    var savedEndpoint = new AssistantEndpoint
+                    {
+                        BaseUrl = prefs.DefaultBaseUrl,
+                        DisplayName = displayName,
+                        Origin = origin,
+                        Health = savedHealth
+                    };
+
+                    if (savedHealth != null)
+                    {
+                        await ConnectToEndpointAsync(savedEndpoint, ct, true).ConfigureAwait(false);
+                        return;
+                    }
+
+                    ActiveEndpoint = savedEndpoint;
+                    _lastRetryAction = delegate { return StartOnboardingAsync(); };
+                    Status = ConnectionStatus.Offline;
+                    CurrentScreen = AppScreenState.DefaultOffline;
+                    NotifyStateChanged();
+                    return;
+                }
+            }
+
             LocalOnboardingEndpoint = null;
             IsCheckingLocalOnboarding = true;
             CurrentScreen = AppScreenState.Onboarding;
@@ -623,12 +691,12 @@ namespace AukaiWindowsCore
             await ConnectToEndpointAsync(endpoint, ct).ConfigureAwait(false);
         }
 
-        public async Task ConnectToEndpointAsync(AssistantEndpoint endpoint, CancellationToken ct = default(CancellationToken))
+        public async Task ConnectToEndpointAsync(AssistantEndpoint endpoint, CancellationToken ct = default(CancellationToken), bool resumeLatestSession = true)
         {
             if (endpoint == null) return;
 
             ActiveEndpoint = endpoint;
-            _lastRetryAction = delegate { return ConnectToEndpointAsync(endpoint); };
+            _lastRetryAction = delegate { return ConnectToEndpointAsync(endpoint, default(CancellationToken), resumeLatestSession); };
             var latestHealth = await _runtimeClient.CheckHealthAsync(endpoint.BaseUrl, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
             if (latestHealth == null)
             {
@@ -651,8 +719,10 @@ namespace AukaiWindowsCore
 
             try
             {
-                await OpenAcpSessionAsync(endpoint, ct).ConfigureAwait(false);
+                await OpenAcpSessionAsync(endpoint, ct, resumeLatestSession).ConfigureAwait(false);
                 SaveDefaultEndpoint(endpoint);
+                // Always resume the active session on subsequent transient disconnect retries (MAJOR-01)
+                _lastRetryAction = delegate { return ConnectToEndpointAsync(endpoint, default(CancellationToken), true); };
                 Status = ConnectionStatus.Online;
                 CurrentScreen = AppScreenState.Chat;
                 NotifyStateChanged();
@@ -733,24 +803,60 @@ namespace AukaiWindowsCore
                 throw new InvalidOperationException("O assistente não está conectado no momento.");
             }
 
-            Messages.Add(new ChatMessage("user", text.Trim()));
+            var userMsg = new ChatMessage("user", text.Trim());
+            lock (_historyLock)
+            {
+                _allHistoryMessages.Add(userMsg);
+                Messages.Add(userMsg);
+            }
             NotifyStateChanged();
 
             var reply = await _activeSession.SendPromptAsync(text.Trim(), ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(reply))
             {
-                Messages.Add(new ChatMessage("assistant", reply));
+                var assistantMsg = new ChatMessage("assistant", reply);
+                lock (_historyLock)
+                {
+                    _allHistoryMessages.Add(assistantMsg);
+                    Messages.Add(assistantMsg);
+                }
             }
             NotifyStateChanged();
             return reply;
+        }
+
+        public List<ChatMessage> LoadOlderMessages(int pageSize = DefaultHistoryPageSize)
+        {
+            var result = new List<ChatMessage>();
+            if (pageSize <= 0) return result;
+
+            lock (_historyLock)
+            {
+                if (_allHistoryMessages.Count <= Messages.Count) return result;
+
+                int remaining = _allHistoryMessages.Count - Messages.Count;
+                int toLoad = Math.Min(pageSize, remaining);
+                int startIndex = remaining - toLoad;
+                for (int i = startIndex; i < startIndex + toLoad; i++)
+                {
+                    result.Add(_allHistoryMessages[i]);
+                }
+
+                Messages.InsertRange(0, result);
+            }
+            return result;
         }
 
         public async Task RestartSessionAsync(CancellationToken ct = default(CancellationToken))
         {
             if (ActiveEndpoint == null) return;
             await CloseActiveSessionAsync().ConfigureAwait(false);
-            Messages.Clear();
-            await ConnectToEndpointAsync(ActiveEndpoint, ct).ConfigureAwait(false);
+            lock (_historyLock)
+            {
+                _allHistoryMessages.Clear();
+                Messages.Clear();
+            }
+            await ConnectToEndpointAsync(ActiveEndpoint, ct, false).ConfigureAwait(false);
         }
 
         public async Task UpdateAssistantAsync()
@@ -783,7 +889,7 @@ namespace AukaiWindowsCore
             Status = ConnectionStatus.Disconnected;
         }
 
-        private async Task OpenAcpSessionAsync(AssistantEndpoint endpoint, CancellationToken ct)
+        private async Task OpenAcpSessionAsync(AssistantEndpoint endpoint, CancellationToken ct, bool resumeLatestSession = true)
         {
             await CloseActiveSessionAsync().ConfigureAwait(false);
             var session = _acpFactory();
@@ -800,8 +906,28 @@ namespace AukaiWindowsCore
                     NotifyStateChanged();
                 }
             };
-            await session.ConnectAndInitializeAsync(endpoint.BuildWebSocketUri(), ct).ConfigureAwait(false);
+            await session.ConnectAndInitializeAsync(endpoint.BuildWebSocketUri(), ct, resumeLatestSession).ConfigureAwait(false);
             _activeSession = session;
+
+            lock (_historyLock)
+            {
+                _allHistoryMessages.Clear();
+                Messages.Clear();
+                var replayed = session.ReplayedHistory;
+                if (replayed != null && replayed.Count > 0)
+                {
+                    for (int i = 0; i < replayed.Count; i++)
+                    {
+                        _allHistoryMessages.Add(replayed[i]);
+                    }
+
+                    int start = Math.Max(0, _allHistoryMessages.Count - DefaultHistoryPageSize);
+                    for (int i = start; i < _allHistoryMessages.Count; i++)
+                    {
+                        Messages.Add(_allHistoryMessages[i]);
+                    }
+                }
+            }
         }
 
         private async Task CloseActiveSessionAsync()
