@@ -4,7 +4,7 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 
 ---
 
-## Principais Capacidades (`v0.3.1`)
+## Principais Capacidades (`v0.3.2`)
 
 - **Onboarding desktop passo a passo (`desktop-onboarding`):** ao abrir, verifica se já há container local rodando sem conectar automaticamente e exibe as opções **Conectar ao assistente local**, **Procurar na rede (Em breve)** e **Configurar um novo assistente**.
 - **Configuração guiada de nova máquina Windows:** verifica **1. WSL** → **2. Docker Desktop** (com **Baixar pelo site oficial** e **Instalar via `winget`**), oferece **Executar tudo** com pop-up de confirmação (que vira **Cancelar [tarefa]** durante a execução), exibe **Reiniciar computador** somente quando dependências foram instaladas na sessão (preservando o estado ao voltar) e oferece **Criar novo assistente** diretamente quando WSL e Docker já estão prontos.

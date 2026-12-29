@@ -15,13 +15,14 @@
         <Grid x:Name="AppTitleBarDragArea" Grid.Row="0" Background="Transparent" Height="36" Padding="0">
             <StackPanel x:Name="BrandHeaderStack" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="0">
                 <!-- Circular avatar (68x68): switches between aukai_black (Dark) and aukai_white (Light) -->
-                <Grid Width="68" Height="68" HorizontalAlignment="Center">
-                    <Ellipse Width="68" Height="68" Stroke="{ThemeResource AukaiAvatarBorder}" StrokeThickness="1">
-                        <Ellipse.Fill>
-                            <ImageBrush x:Name="AvatarImageBrush" Stretch="UniformToFill" />
-                        </Ellipse.Fill>
-                    </Ellipse>
-                </Grid>
+                <Border Width="68"
+                        Height="68"
+                        CornerRadius="34"
+                        BorderBrush="{ThemeResource AukaiAvatarBorder}"
+                        BorderThickness="1"
+                        HorizontalAlignment="Center">
+                    <Image x:Name="AvatarImage" Stretch="UniformToFill" />
+                </Border>
 
                 <!-- Overlapping Aukai_ pill badge -->
                 <Border x:Name="AukaiPillBorder"
