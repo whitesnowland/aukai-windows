@@ -5,6 +5,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -51,6 +52,8 @@ namespace AukaiWindowsApp
         private StringBuilder _streamingBuffer;
         private Border _streamingBubble;
         private bool _isSending;
+        private bool _chatInitialScrollPending;
+        private bool _isLoadingOlderHistory;
 
         public MainWindow(AppController controller, RuntimeClient runtimeClient)
         {
@@ -275,7 +278,7 @@ namespace AukaiWindowsApp
             menu.Items.Add(new MenuFlyoutSeparator());
 
             var onboardingItem = new MenuFlyoutItem { Text = "Início / Onboarding" };
-            onboardingItem.Click += async (_, __) => await _controller.StartOnboardingAsync();
+            onboardingItem.Click += async (_, __) => await _controller.StartOnboardingAsync(forceOnboarding: true);
             menu.Items.Add(onboardingItem);
 
             var switchItem = new MenuFlyoutItem { Text = "Trocar assistente / Re-escanear" };
@@ -456,7 +459,7 @@ namespace AukaiWindowsApp
                 IsEnabled = !checking
             };
             ToolTipService.SetToolTip(recheckLocalBtn, "Verificar novamente se há um container local rodando");
-            recheckLocalBtn.Click += async (_, __) => await _controller.StartOnboardingAsync();
+            recheckLocalBtn.Click += async (_, __) => await _controller.StartOnboardingAsync(forceOnboarding: true);
             Grid.SetColumn(recheckLocalBtn, 1);
             localBtnRow.Children.Add(recheckLocalBtn);
 
@@ -648,7 +651,7 @@ namespace AukaiWindowsApp
                 Content = "Voltar",
                 IsEnabled = !isBusy
             };
-            backBtn.Click += async (_, __) => await _controller.StartOnboardingAsync();
+            backBtn.Click += async (_, __) => await _controller.StartOnboardingAsync(forceOnboarding: true);
             footerRow.Children.Add(backBtn);
 
             var recheckBtn = new Button
@@ -986,7 +989,7 @@ namespace AukaiWindowsApp
 
             var retryBtn = CreateAccentButton("Tentar novamente");
             retryBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
-            retryBtn.Click += async (_, __) => await _controller.StartupAsync();
+            retryBtn.Click += async (_, __) => await _controller.RetryLastActionAsync();
             panel.Children.Add(retryBtn);
 
             var searchBtn = new Button { Content = "Procurar outro assistente", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -1195,7 +1198,7 @@ namespace AukaiWindowsApp
             }
 
             _chatStack = new StackPanel { Padding = new Thickness(22, 8, 22, 16), Spacing = 14 };
-            foreach (var msg in _controller.Messages)
+            foreach (var msg in _controller.GetMessagesSnapshot())
             {
                 _chatStack.Children.Add(CreateMessageBlock(msg, isDark));
             }
@@ -1224,11 +1227,36 @@ namespace AukaiWindowsApp
             });
             _chatStack.Children.Add(_typingPanel);
 
-            _chatScroll = new ScrollViewer
+            if (_chatScroll != null)
+            {
+                _chatScroll.ViewChanged -= OnChatScrollViewChanged;
+            }
+            _chatInitialScrollPending = true;
+            _isLoadingOlderHistory = false;
+            var newScroll = new ScrollViewer
             {
                 Content = _chatStack,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto
             };
+            newScroll.ViewChanged += OnChatScrollViewChanged;
+            RoutedEventHandler onLoaded = null;
+            onLoaded = (_, __) =>
+            {
+                newScroll.Loaded -= onLoaded;
+                if (newScroll != _chatScroll) return;
+                newScroll.UpdateLayout();
+                newScroll.ChangeView(null, newScroll.ScrollableHeight, null, true);
+                if (!_isSending) _chatInput?.Focus(FocusState.Programmatic);
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+                {
+                    if (newScroll == _chatScroll)
+                    {
+                        _chatInitialScrollPending = false;
+                    }
+                });
+            };
+            newScroll.Loaded += onLoaded;
+            _chatScroll = newScroll;
             Grid.SetRow(_chatScroll, 1);
             grid.Children.Add(_chatScroll);
 
@@ -1321,13 +1349,47 @@ namespace AukaiWindowsApp
             Grid.SetRow(bottomGrid, 2);
             grid.Children.Add(bottomGrid);
 
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                _chatScroll?.ChangeView(null, _chatScroll.ScrollableHeight, null);
-                if (!_isSending) _chatInput?.Focus(FocusState.Programmatic);
-            });
-
             return grid;
+        }
+
+        private void OnChatScrollViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+        {
+            if (!ReferenceEquals(sender, _chatScroll) || _chatInitialScrollPending || _isLoadingOlderHistory || _chatScroll == null || _chatStack == null)
+            {
+                return;
+            }
+            if (e.IsIntermediate || _chatScroll.ScrollableHeight <= 0 || !_controller.HasMoreHistory || _chatScroll.VerticalOffset > 24)
+            {
+                return;
+            }
+
+            _isLoadingOlderHistory = true;
+            var activeScroll = _chatScroll;
+            double prevScrollable = activeScroll.ScrollableHeight;
+            double prevOffset = activeScroll.VerticalOffset;
+
+            var older = _controller.LoadOlderMessages();
+            if (older.Count > 0)
+            {
+                bool isDark = IsDarkAppTheme();
+                for (int i = 0; i < older.Count; i++)
+                {
+                    _chatStack.Children.Insert(i, CreateMessageBlock(older[i], isDark));
+                }
+
+                _chatStack.UpdateLayout();
+                activeScroll.UpdateLayout();
+                double delta = Math.Max(0, activeScroll.ScrollableHeight - prevScrollable);
+                activeScroll.ChangeView(null, prevOffset + delta, null, true);
+            }
+
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (activeScroll == _chatScroll)
+                {
+                    _isLoadingOlderHistory = false;
+                }
+            });
         }
 
         private async Task HandleSendAsync()
