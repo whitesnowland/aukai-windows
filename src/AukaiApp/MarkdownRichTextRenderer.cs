@@ -19,6 +19,7 @@ namespace AukaiWindowsApp
     {
         private static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Segoe UI");
         private static readonly FontFamily MonoFont = new FontFamily("Cascadia Mono, Cascadia Code, Consolas");
+        private static readonly Brush TransparentBrush = new SolidColorBrush(Colors.Transparent);
 
         private sealed class RenderPalette
         {
@@ -26,11 +27,14 @@ namespace AukaiWindowsApp
             public Brush MutedFg;
             public Brush InlineCodeFg;
             public Brush FileRefFg;
+            public Brush FileRefLinkFg;
             public Brush LinkFg;
             public Brush CheckDoneFg;
             public Brush CodeBg;
             public Brush CodeHeaderBg;
             public Brush CodeBorder;
+            public Brush LineHighlightBg;
+            public Brush LineHighlightBorder;
             public Brush QuoteBg;
             public Brush QuoteBar;
             public Brush DividerBrush;
@@ -50,11 +54,14 @@ namespace AukaiWindowsApp
             MutedFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x9C, 0xA3, 0xAF)),
             InlineCodeFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x93, 0xC5, 0xFD)),
             FileRefFg = new SolidColorBrush(Color.FromArgb(0xFF, 0xCB, 0xD5, 0xE1)),
+            FileRefLinkFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x5E, 0xEA, 0xD4)),
             LinkFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x60, 0xA5, 0xFA)),
             CheckDoneFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x22, 0xC5, 0x5E)),
             CodeBg = new SolidColorBrush(Color.FromArgb(0xCC, 0x14, 0x17, 0x1D)),
             CodeHeaderBg = new SolidColorBrush(Color.FromArgb(0xE0, 0x1B, 0x1F, 0x28)),
             CodeBorder = new SolidColorBrush(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF)),
+            LineHighlightBg = new SolidColorBrush(Color.FromArgb(0x30, 0x38, 0xBD, 0xF8)),
+            LineHighlightBorder = new SolidColorBrush(Color.FromArgb(0xFF, 0x38, 0xBD, 0xF8)),
             QuoteBg = new SolidColorBrush(Color.FromArgb(0x22, 0x94, 0xA3, 0xB8)),
             QuoteBar = new SolidColorBrush(Color.FromArgb(0xFF, 0x64, 0x74, 0x8B)),
             DividerBrush = new SolidColorBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)),
@@ -74,11 +81,14 @@ namespace AukaiWindowsApp
             MutedFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x64, 0x74, 0x8B)),
             InlineCodeFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x1D, 0x4E, 0xD8)),
             FileRefFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x33, 0x41, 0x55)),
+            FileRefLinkFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x0F, 0x76, 0x6E)),
             LinkFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x03, 0x69, 0xA1)),
             CheckDoneFg = new SolidColorBrush(Color.FromArgb(0xFF, 0x16, 0xA3, 0x4A)),
             CodeBg = new SolidColorBrush(Color.FromArgb(0xFF, 0xF4, 0xF6, 0xF9)),
             CodeHeaderBg = new SolidColorBrush(Color.FromArgb(0xFF, 0xE8, 0xED, 0xF4)),
             CodeBorder = new SolidColorBrush(Color.FromArgb(0x1E, 0x00, 0x00, 0x00)),
+            LineHighlightBg = new SolidColorBrush(Color.FromArgb(0x26, 0x02, 0x84, 0xC7)),
+            LineHighlightBorder = new SolidColorBrush(Color.FromArgb(0xFF, 0x02, 0x84, 0xC7)),
             QuoteBg = new SolidColorBrush(Color.FromArgb(0x14, 0x64, 0x74, 0x8B)),
             QuoteBar = new SolidColorBrush(Color.FromArgb(0xFF, 0x94, 0xA3, 0xB8)),
             DividerBrush = new SolidColorBrush(Color.FromArgb(0x22, 0x00, 0x00, 0x00)),
@@ -92,7 +102,7 @@ namespace AukaiWindowsApp
             SyntaxType = new SolidColorBrush(Color.FromArgb(0xFF, 0x03, 0x69, 0xA1))
         };
 
-        public static UIElement Render(string markdown, bool isDark)
+        public static UIElement Render(string markdown, bool isDark, Action<MarkdownInlineSpan> onFileReferenceClick = null)
         {
             var palette = isDark ? DarkPalette : LightPalette;
             var container = new StackPanel { Spacing = 8 };
@@ -126,20 +136,287 @@ namespace AukaiWindowsApp
                         break;
 
                     case MarkdownBlockKind.Blockquote:
-                        container.Children.Add(RenderBlockquote(block, palette));
+                        container.Children.Add(RenderBlockquote(block, palette, onFileReferenceClick));
                         break;
 
                     case MarkdownBlockKind.Table:
-                        container.Children.Add(RenderTable(block, palette));
+                        container.Children.Add(RenderTable(block, palette, onFileReferenceClick));
                         break;
 
                     default:
-                        container.Children.Add(RenderTextBlock(block, palette));
+                        container.Children.Add(RenderTextBlock(block, palette, onFileReferenceClick));
                         break;
                 }
             }
 
             return container;
+        }
+
+        public static string MapExtensionToSyntaxLanguage(string extension)
+        {
+            if (string.IsNullOrWhiteSpace(extension)) return string.Empty;
+            var ext = extension.Trim().TrimStart('.').ToLowerInvariant();
+            return ext switch
+            {
+                "cs" => "csharp",
+                "py" => "python",
+                "js" or "mjs" or "cjs" => "javascript",
+                "jsx" => "javascript",
+                "ts" or "mts" or "cts" => "typescript",
+                "tsx" => "typescript",
+                "json" or "jsonc" => "json",
+                "yml" or "yaml" => "yaml",
+                "sql" => "sql",
+                "sh" or "bash" or "zsh" => "bash",
+                "ps1" or "psm1" or "psd1" => "powershell",
+                "xml" or "xaml" or "csproj" or "props" or "targets" or "appxmanifest" or "svg" => "xml",
+                "html" or "htm" => "html",
+                "go" => "go",
+                "rs" => "rust",
+                "java" => "java",
+                "swift" => "swift",
+                "kt" or "kts" => "kotlin",
+                "c" or "h" => "c",
+                "cpp" or "cc" or "cxx" or "hpp" => "cpp",
+                _ => string.Empty
+            };
+        }
+
+        public static bool IsMarkdownExtension(string extension)
+        {
+            if (string.IsNullOrWhiteSpace(extension)) return false;
+            var ext = extension.Trim().TrimStart('.').ToLowerInvariant();
+            return ext == "md" || ext == "markdown";
+        }
+
+        public static UIElement RenderCodeDocument(
+            string content,
+            string language,
+            bool isDark,
+            int? startLine,
+            int? endLine,
+            out UIElement highlightedTarget)
+        {
+            highlightedTarget = null;
+            var palette = isDark ? DarkPalette : LightPalette;
+            var normalized = (content ?? string.Empty).Replace("\r\n", "\n").Replace("\r", "\n");
+            var tokens = SyntaxHighlighter.Tokenize(normalized, language);
+
+            var lines = SplitTokensByLine(tokens);
+            if (lines.Count == 0)
+            {
+                lines.Add(new List<SyntaxToken>());
+            }
+
+            int totalLines = lines.Count;
+            int effectiveStart = startLine.HasValue ? Math.Max(1, Math.Min(startLine.Value, totalLines)) : -1;
+            int effectiveEnd = endLine.HasValue
+                ? Math.Max(effectiveStart, Math.Min(endLine.Value, totalLines))
+                : effectiveStart;
+            bool hasHighlight = startLine.HasValue && effectiveStart >= 1 && effectiveStart <= totalLines;
+            int gutterWidth = Math.Max(34, totalLines.ToString().Length * 9 + 18);
+
+            var grid = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gutterWidth) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            UIElement localHighlightedTarget = null;
+            int rowIdx = 0;
+            void AddBand(int firstLine, int lastLine, bool isHighlighted)
+            {
+                if (firstLine > lastLine) return;
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                var numSb = new System.Text.StringBuilder();
+                for (int ln = firstLine; ln <= lastLine; ln++)
+                {
+                    if (ln > firstLine) numSb.Append('\n');
+                    numSb.Append(ln);
+                }
+
+                var numBorder = new Border
+                {
+                    Background = isHighlighted ? palette.LineHighlightBg : TransparentBrush,
+                    BorderBrush = isHighlighted ? palette.LineHighlightBorder : palette.CodeBorder,
+                    BorderThickness = new Thickness(isHighlighted ? 3 : 0, 0, 1, 0),
+                    Padding = new Thickness(6, 2, 8, 2),
+                    Child = new TextBlock
+                    {
+                        Text = numSb.ToString(),
+                        FontFamily = MonoFont,
+                        FontSize = 12.5,
+                        LineHeight = 19,
+                        LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                        Foreground = palette.MutedFg,
+                        TextAlignment = TextAlignment.Right
+                    }
+                };
+                Grid.SetRow(numBorder, rowIdx);
+                Grid.SetColumn(numBorder, 0);
+                grid.Children.Add(numBorder);
+
+                var bandRtb = new RichTextBlock
+                {
+                    IsTextSelectionEnabled = true,
+                    TextWrapping = TextWrapping.NoWrap,
+                    FontFamily = MonoFont,
+                    FontSize = 12.5,
+                    Foreground = palette.TextFg,
+                    LineHeight = 19,
+                    LineStackingStrategy = LineStackingStrategy.BlockLineHeight
+                };
+                var para = new Paragraph();
+                for (int ln = firstLine; ln <= lastLine; ln++)
+                {
+                    if (ln > firstLine)
+                    {
+                        para.Inlines.Add(new LineBreak());
+                    }
+                    var lineTokens = lines[ln - 1];
+                    if (lineTokens.Count == 0)
+                    {
+                        para.Inlines.Add(new Run { Text = " " });
+                    }
+                    else
+                    {
+                        foreach (var tok in lineTokens)
+                        {
+                            para.Inlines.Add(CreateSyntaxRun(tok, palette));
+                        }
+                    }
+                }
+                bandRtb.Blocks.Add(para);
+
+                var codeBorder = new Border
+                {
+                    Background = isHighlighted ? palette.LineHighlightBg : TransparentBrush,
+                    Padding = new Thickness(10, 2, 12, 2),
+                    Child = bandRtb
+                };
+                Grid.SetRow(codeBorder, rowIdx);
+                Grid.SetColumn(codeBorder, 1);
+                grid.Children.Add(codeBorder);
+
+                if (isHighlighted && localHighlightedTarget == null)
+                {
+                    localHighlightedTarget = codeBorder;
+                }
+
+                rowIdx++;
+            }
+
+            if (hasHighlight)
+            {
+                AddBand(1, effectiveStart - 1, false);
+                AddBand(effectiveStart, effectiveEnd, true);
+                AddBand(effectiveEnd + 1, totalLines, false);
+            }
+            else
+            {
+                AddBand(1, totalLines, false);
+            }
+
+            highlightedTarget = localHighlightedTarget;
+
+            var codeFrame = new Border
+            {
+                Background = palette.CodeBg,
+                BorderBrush = palette.CodeBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(0, 6, 0, 6),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Child = grid
+            };
+
+            var scroll = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalScrollMode = ScrollMode.Disabled,
+                Content = codeFrame
+            };
+            scroll.SizeChanged += (_, e) =>
+            {
+                if (e.NewSize.Width > 4)
+                {
+                    grid.MinWidth = e.NewSize.Width - 2;
+                }
+            };
+            return scroll;
+        }
+
+        public static UIElement RenderPlainTextDocument(string content, bool isDark)
+        {
+            var palette = isDark ? DarkPalette : LightPalette;
+            var rtb = new RichTextBlock
+            {
+                IsTextSelectionEnabled = true,
+                TextWrapping = TextWrapping.Wrap,
+                FontFamily = MonoFont,
+                FontSize = 12.5,
+                Foreground = palette.TextFg,
+                LineHeight = 20
+            };
+            var para = new Paragraph();
+            para.Inlines.Add(new Run { Text = content ?? string.Empty });
+            rtb.Blocks.Add(para);
+            return rtb;
+        }
+
+        public static bool CopyTextToClipboard(string text)
+        {
+            return TryCopyToClipboard(text);
+        }
+
+        private static List<List<SyntaxToken>> SplitTokensByLine(List<SyntaxToken> tokens)
+        {
+            var result = new List<List<SyntaxToken>> { new List<SyntaxToken>() };
+            if (tokens == null) return result;
+
+            foreach (var tok in tokens)
+            {
+                if (string.IsNullOrEmpty(tok.Text)) continue;
+                var parts = tok.Text.Split('\n');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (i > 0)
+                    {
+                        result.Add(new List<SyntaxToken>());
+                    }
+                    if (parts[i].Length > 0)
+                    {
+                        result[result.Count - 1].Add(new SyntaxToken(tok.Kind, parts[i]));
+                    }
+                }
+            }
+            return result;
+        }
+
+        private static Run CreateSyntaxRun(SyntaxToken tok, RenderPalette palette)
+        {
+            var run = new Run { Text = tok.Text };
+            switch (tok.Kind)
+            {
+                case SyntaxTokenKind.Keyword:
+                    run.Foreground = palette.SyntaxKeyword;
+                    run.FontWeight = FontWeights.SemiBold;
+                    break;
+                case SyntaxTokenKind.String:
+                    run.Foreground = palette.SyntaxString;
+                    break;
+                case SyntaxTokenKind.Comment:
+                    run.Foreground = palette.SyntaxComment;
+                    run.FontStyle = FontStyle.Italic;
+                    break;
+                case SyntaxTokenKind.Number:
+                    run.Foreground = palette.SyntaxNumber;
+                    break;
+                case SyntaxTokenKind.TypeOrIdentifier:
+                    run.Foreground = palette.SyntaxType;
+                    break;
+            }
+            return run;
         }
 
         private static RichTextBlock CreateBaseRichTextBlock(Brush foreground)
@@ -155,7 +432,7 @@ namespace AukaiWindowsApp
             };
         }
 
-        private static UIElement RenderTextBlock(MarkdownBlock block, RenderPalette palette)
+        private static UIElement RenderTextBlock(MarkdownBlock block, RenderPalette palette, Action<MarkdownInlineSpan> onFileReferenceClick)
         {
             var rtb = CreateBaseRichTextBlock(palette.TextFg);
             var para = new Paragraph();
@@ -175,20 +452,20 @@ namespace AukaiWindowsApp
                     };
                     rtb.LineHeight = block.Level == 1 ? 26 : (block.Level == 2 ? 23 : 20);
                     rtb.Margin = new Thickness(0, block.Level <= 2 ? 4 : 2, 0, 0);
-                    AppendInlines(para.Inlines, block.Inlines, palette);
+                    AppendInlines(para.Inlines, block.Inlines, palette, onFileReferenceClick);
                     break;
 
                 case MarkdownBlockKind.BulletItem:
                     rtb.Margin = new Thickness(10 + block.IndentLevel * 16, 0, 0, 0);
                     para.Inlines.Add(new Run { Text = block.IndentLevel % 2 == 0 ? "•  " : "◦  ", FontWeight = FontWeights.Bold });
-                    AppendInlines(para.Inlines, block.Inlines, palette);
+                    AppendInlines(para.Inlines, block.Inlines, palette, onFileReferenceClick);
                     break;
 
                 case MarkdownBlockKind.NumberedItem:
                     rtb.Margin = new Thickness(10 + block.IndentLevel * 16, 0, 0, 0);
                     var numPrefix = string.IsNullOrEmpty(block.NumberLabel) ? "1." : block.NumberLabel;
                     para.Inlines.Add(new Run { Text = numPrefix + "  ", FontWeight = FontWeights.SemiBold });
-                    AppendInlines(para.Inlines, block.Inlines, palette);
+                    AppendInlines(para.Inlines, block.Inlines, palette, onFileReferenceClick);
                     break;
 
                 case MarkdownBlockKind.ChecklistItem:
@@ -199,11 +476,11 @@ namespace AukaiWindowsApp
                         Foreground = block.IsChecked ? palette.CheckDoneFg : palette.MutedFg,
                         FontWeight = FontWeights.SemiBold
                     });
-                    AppendInlines(para.Inlines, block.Inlines, palette);
+                    AppendInlines(para.Inlines, block.Inlines, palette, onFileReferenceClick);
                     break;
 
                 default:
-                    AppendInlines(para.Inlines, block.Inlines, palette);
+                    AppendInlines(para.Inlines, block.Inlines, palette, onFileReferenceClick);
                     break;
             }
 
@@ -211,11 +488,11 @@ namespace AukaiWindowsApp
             return rtb;
         }
 
-        private static UIElement RenderBlockquote(MarkdownBlock block, RenderPalette palette)
+        private static UIElement RenderBlockquote(MarkdownBlock block, RenderPalette palette, Action<MarkdownInlineSpan> onFileReferenceClick)
         {
             var rtb = CreateBaseRichTextBlock(palette.MutedFg);
             var para = new Paragraph();
-            AppendInlines(para.Inlines, block.Inlines, palette);
+            AppendInlines(para.Inlines, block.Inlines, palette, onFileReferenceClick);
             rtb.Blocks.Add(para);
 
             return new Border
@@ -230,7 +507,7 @@ namespace AukaiWindowsApp
             };
         }
 
-        private static UIElement RenderTable(MarkdownBlock block, RenderPalette palette)
+        private static UIElement RenderTable(MarkdownBlock block, RenderPalette palette, Action<MarkdownInlineSpan> onFileReferenceClick)
         {
             int colCount = block.TableHeaders != null ? block.TableHeaders.Count : 0;
             if (colCount == 0)
@@ -262,7 +539,7 @@ namespace AukaiWindowsApp
                 cellRtb.FontSize = 13;
                 cellRtb.TextAlignment = GetTextAlignment(block.TableAlignments, c);
                 var p = new Paragraph();
-                AppendInlines(p.Inlines, block.TableHeaders[c], palette);
+                AppendInlines(p.Inlines, block.TableHeaders[c], palette, onFileReferenceClick);
                 cellRtb.Blocks.Add(p);
 
                 var cellBorder = new Border
@@ -294,7 +571,7 @@ namespace AukaiWindowsApp
                         var p = new Paragraph();
                         if (c < row.Count)
                         {
-                            AppendInlines(p.Inlines, row[c], palette);
+                            AppendInlines(p.Inlines, row[c], palette, onFileReferenceClick);
                         }
                         cellRtb.Blocks.Add(p);
 
@@ -473,7 +750,7 @@ namespace AukaiWindowsApp
             };
         }
 
-        private static void AppendInlines(InlineCollection target, List<MarkdownInlineSpan> spans, RenderPalette palette)
+        private static void AppendInlines(InlineCollection target, List<MarkdownInlineSpan> spans, RenderPalette palette, Action<MarkdownInlineSpan> onFileReferenceClick)
         {
             if (spans == null) return;
             foreach (var span in spans)
@@ -489,6 +766,28 @@ namespace AukaiWindowsApp
                     link.Inlines.Add(new Run { Text = span.Text });
                     link.Click += (_, __) => OpenSafeWebUrl(url);
                     target.Add(link);
+                    continue;
+                }
+
+                if (span.Kind == MarkdownInlineKind.FileReference
+                    && onFileReferenceClick != null
+                    && !string.IsNullOrWhiteSpace(span.FileTarget))
+                {
+                    var captured = span;
+                    var fileLink = new Hyperlink
+                    {
+                        Foreground = palette.FileRefLinkFg,
+                        UnderlineStyle = UnderlineStyle.None
+                    };
+                    fileLink.Inlines.Add(new Run
+                    {
+                        Text = span.Text,
+                        FontFamily = MonoFont,
+                        FontWeight = FontWeights.Medium,
+                        FontSize = 13
+                    });
+                    fileLink.Click += (_, __) => onFileReferenceClick(captured);
+                    target.Add(fileLink);
                     continue;
                 }
 
