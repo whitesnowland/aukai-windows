@@ -6,6 +6,14 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- Visualizador integrado somente leitura para referências a arquivos internos citadas no chat (`internal-file-viewer`: `BR-01`–`BR-06`): referências `file://` e caminhos relativos (inclusive em tabelas, no histórico e dentro de documentos `.md` abertos) abrem em painel lateral responsivo ao lado da conversa, preservando histórico e rascunho digitado.
+- Leitura segura via `GET /files?path=...` (`RuntimeClient.ReadFileAsync` + `AppController.ReadWorkspaceFileAsync`) funcionando igualmente para assistentes locais e remotos, com mensagens claras em pt-BR para arquivo ausente (`404`), acesso bloqueado (`403`), acima do limite (`413`), binário (`415`), runtime antiga ou assistente indisponível.
+- Renderização somente leitura (selecionável e copiável em todos os tipos) com botão **Copiar**, fechamento por `×` / `Esc`, Markdown formatado, código em bandas O(1) com seleção multi-linha + destaque de sintaxe + destaque e rolagem para `#L10` / `#L10-L20`, e suporte completo a Claro/Escuro.
+- 14 novos casos BDD em `tests/AukaiCore.Tests/Program.cs` cobrindo `Scenario 1`–`Scenario 8` e regressões de segurança/caminhos relativos (total de 115 verificações automatizadas).
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

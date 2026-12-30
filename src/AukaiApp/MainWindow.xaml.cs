@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
@@ -57,6 +58,14 @@ namespace AukaiWindowsApp
         private bool _streamRenderScheduled;
         private bool _chatInitialScrollPending;
         private bool _isLoadingOlderHistory;
+        private string _chatDraftText = string.Empty;
+
+        private Border _fileViewerHost;
+        private bool _isFileViewerOpen;
+        private bool _isFileViewerLoading;
+        private MarkdownInlineSpan _activeFileRef;
+        private WorkspaceFileResult _activeFileResult;
+        private CancellationTokenSource _fileViewerCts;
 
         public MainWindow(AppController controller, RuntimeClient runtimeClient)
         {
@@ -75,6 +84,16 @@ namespace AukaiWindowsApp
             _controller.AssistantChunkReceived += chunk => DispatcherQueue.TryEnqueue(() => AppendStreamingChunk(chunk));
 
             Closed += OnWindowClosed;
+            var escapeAccelerator = new KeyboardAccelerator { Key = VirtualKey.Escape };
+            escapeAccelerator.Invoked += (_, args) =>
+            {
+                if (_isFileViewerOpen && _controller.CurrentScreen == AppScreenState.Chat)
+                {
+                    args.Handled = true;
+                    CloseFileViewer();
+                }
+            };
+            RootGrid.KeyboardAccelerators.Add(escapeAccelerator);
             _ = _controller.StartOnboardingAsync();
         }
 
@@ -228,6 +247,7 @@ namespace AukaiWindowsApp
 
         private void OnWindowClosed(object sender, WindowEventArgs args)
         {
+            CancelFileViewerRequest();
             try { _controller.ShutdownAsync().Wait(2000); } catch { }
             try { _runtimeClient?.Dispose(); } catch { }
         }
@@ -357,6 +377,15 @@ namespace AukaiWindowsApp
 
         private void RenderCurrentScreen()
         {
+            if (_chatInput != null && _controller.CurrentScreen == AppScreenState.Chat)
+            {
+                _chatDraftText = _chatInput.Text ?? string.Empty;
+            }
+            if (_controller.CurrentScreen != AppScreenState.Chat)
+            {
+                ResetFileViewerState();
+            }
+
             UpdateHeaderTooltip();
 
             bool hideBrandHeader = _controller.CurrentScreen == AppScreenState.Onboarding
@@ -1166,6 +1195,10 @@ namespace AukaiWindowsApp
         private UIElement BuildChatView()
         {
             var isDark = IsDarkAppTheme();
+            var rootSplit = new Grid();
+            rootSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 260 });
+            rootSplit.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
             var grid = new Grid();
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -1288,6 +1321,7 @@ namespace AukaiWindowsApp
             _chatInput = new TextBox
             {
                 PlaceholderText = "Pergunte qualquer coisa ao Aukai...",
+                Text = _chatDraftText ?? string.Empty,
                 FontFamily = UiFont,
                 FontSize = 13.5,
                 AcceptsReturn = true,
@@ -1298,6 +1332,7 @@ namespace AukaiWindowsApp
                 Padding = new Thickness(2, 6, 6, 6),
                 VerticalAlignment = VerticalAlignment.Center
             };
+            _chatInput.TextChanged += (_, __) => { _chatDraftText = _chatInput.Text ?? string.Empty; };
             _chatInput.Resources["TextControlBackgroundPointerOver"] = new SolidColorBrush(Colors.Transparent);
             _chatInput.Resources["TextControlBackgroundFocused"] = new SolidColorBrush(Colors.Transparent);
             _chatInput.Resources["TextControlBorderBrush"] = new SolidColorBrush(Colors.Transparent);
@@ -1352,7 +1387,37 @@ namespace AukaiWindowsApp
             Grid.SetRow(bottomGrid, 2);
             grid.Children.Add(bottomGrid);
 
-            return grid;
+            Grid.SetColumn(grid, 0);
+            rootSplit.Children.Add(grid);
+
+            _fileViewerHost = new Border
+            {
+                Width = 440,
+                Margin = new Thickness(0, 8, 16, 16),
+                Background = GetCardBg(),
+                BorderBrush = GetCardBorder(),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Visibility = _isFileViewerOpen ? Visibility.Visible : Visibility.Collapsed
+            };
+            rootSplit.SizeChanged += (_, e) =>
+            {
+                if (_fileViewerHost != null && e.NewSize.Width > 0)
+                {
+                    double availableForViewer = Math.Max(220, e.NewSize.Width - 260 - 16);
+                    double desired = Math.Floor(e.NewSize.Width * 0.46);
+                    _fileViewerHost.Width = Math.Max(220, Math.Min(480, Math.Min(desired, availableForViewer)));
+                }
+            };
+            Grid.SetColumn(_fileViewerHost, 1);
+            rootSplit.Children.Add(_fileViewerHost);
+
+            if (_isFileViewerOpen)
+            {
+                RefreshFileViewerContent();
+            }
+
+            return rootSplit;
         }
 
         private void OnChatScrollViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
@@ -1403,6 +1468,7 @@ namespace AukaiWindowsApp
 
             _isSending = true;
             _streamingGeneration++;
+            _chatDraftText = string.Empty;
             _chatInput.Text = string.Empty;
             if (_sendButton != null) _sendButton.IsEnabled = false;
             _streamingBuffer = new StringBuilder();
@@ -1472,7 +1538,7 @@ namespace AukaiWindowsApp
                 || (_chatScroll != null && (_chatScroll.ScrollableHeight - _chatScroll.VerticalOffset) <= 64);
 
             var isDark = IsDarkAppTheme();
-            var rendered = MarkdownRichTextRenderer.Render(_streamingBuffer.ToString(), isDark);
+            var rendered = MarkdownRichTextRenderer.Render(_streamingBuffer.ToString(), isDark, OpenInternalFileReference);
             if (isNewBubble)
             {
                 _streamingBubble = new Border
@@ -1547,8 +1613,403 @@ namespace AukaiWindowsApp
                 Padding = new Thickness(18, 14, 18, 14),
                 MaxWidth = 640,
                 HorizontalAlignment = HorizontalAlignment.Left,
-                Child = MarkdownRichTextRenderer.Render(markdown, isDark)
+                Child = MarkdownRichTextRenderer.Render(markdown, isDark, OpenInternalFileReference)
             };
+        }
+
+        private void OpenInternalFileReference(MarkdownInlineSpan fileRef)
+        {
+            if (fileRef == null || string.IsNullOrWhiteSpace(fileRef.FileTarget)) return;
+            _ = LoadInternalFileAsync(fileRef, null);
+        }
+
+        private void OpenInternalFileReferenceFromDocument(MarkdownInlineSpan fileRef, string currentDocumentPath)
+        {
+            if (fileRef == null || string.IsNullOrWhiteSpace(fileRef.FileTarget)) return;
+            var rawTarget = fileRef.FileTarget;
+            var resolved = MarkdownParser.ResolveRelativeFileTarget(currentDocumentPath, rawTarget);
+            string fallbackTarget = null;
+            if (!string.Equals(resolved, rawTarget, StringComparison.OrdinalIgnoreCase)
+                && !rawTarget.StartsWith("./", StringComparison.Ordinal)
+                && !rawTarget.StartsWith("../", StringComparison.Ordinal)
+                && !rawTarget.StartsWith(".\\", StringComparison.Ordinal)
+                && !rawTarget.StartsWith("..\\", StringComparison.Ordinal))
+            {
+                fallbackTarget = rawTarget;
+            }
+            var resolvedSpan = new MarkdownInlineSpan(MarkdownInlineKind.FileReference, fileRef.Text)
+            {
+                FileTarget = resolved,
+                StartLine = fileRef.StartLine,
+                EndLine = fileRef.EndLine
+            };
+            _ = LoadInternalFileAsync(resolvedSpan, fallbackTarget);
+        }
+
+        private async Task LoadInternalFileAsync(MarkdownInlineSpan fileRef, string fallbackTarget)
+        {
+            CancelFileViewerRequest();
+            var cts = new CancellationTokenSource();
+            _fileViewerCts = cts;
+
+            _activeFileRef = fileRef;
+            _activeFileResult = null;
+            _isFileViewerOpen = true;
+            _isFileViewerLoading = true;
+            RefreshFileViewerContent();
+
+            try
+            {
+                var result = await _controller.ReadWorkspaceFileAsync(fileRef.FileTarget, cts.Token);
+                if (!result.Success
+                    && result.ErrorKind == WorkspaceFileErrorKind.NotFound
+                    && !string.IsNullOrWhiteSpace(fallbackTarget)
+                    && ReferenceEquals(_fileViewerCts, cts))
+                {
+                    var fallbackResult = await _controller.ReadWorkspaceFileAsync(fallbackTarget, cts.Token);
+                    if (fallbackResult.Success)
+                    {
+                        result = fallbackResult;
+                    }
+                }
+
+                if (!ReferenceEquals(_fileViewerCts, cts) || cts.IsCancellationRequested) return;
+
+                _activeFileResult = result;
+                _isFileViewerLoading = false;
+                RefreshFileViewerContent();
+            }
+            catch (OperationCanceledException)
+            {
+                // Superseded by another file click or closed by user
+            }
+            catch
+            {
+                if (!ReferenceEquals(_fileViewerCts, cts) || cts.IsCancellationRequested) return;
+                _activeFileResult = new WorkspaceFileResult
+                {
+                    Success = false,
+                    ErrorKind = WorkspaceFileErrorKind.Unavailable,
+                    HumanError = "Não foi possível carregar o arquivo no momento."
+                };
+                _isFileViewerLoading = false;
+                RefreshFileViewerContent();
+            }
+            finally
+            {
+                if (ReferenceEquals(_fileViewerCts, cts))
+                {
+                    _fileViewerCts = null;
+                }
+                try { cts.Dispose(); } catch { }
+            }
+        }
+
+        private void CloseFileViewer()
+        {
+            ResetFileViewerState();
+            if (_fileViewerHost != null)
+            {
+                _fileViewerHost.Visibility = Visibility.Collapsed;
+                _fileViewerHost.Child = null;
+            }
+        }
+
+        private void ResetFileViewerState()
+        {
+            CancelFileViewerRequest();
+            _isFileViewerOpen = false;
+            _isFileViewerLoading = false;
+            _activeFileRef = null;
+            _activeFileResult = null;
+        }
+
+        private void CancelFileViewerRequest()
+        {
+            var cts = _fileViewerCts;
+            _fileViewerCts = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+            }
+        }
+
+        private void RefreshFileViewerContent()
+        {
+            if (_fileViewerHost == null) return;
+            if (!_isFileViewerOpen)
+            {
+                _fileViewerHost.Visibility = Visibility.Collapsed;
+                _fileViewerHost.Child = null;
+                return;
+            }
+
+            bool isDark = IsDarkAppTheme();
+            _fileViewerHost.Background = GetCardBg();
+            _fileViewerHost.BorderBrush = GetCardBorder();
+            _fileViewerHost.Visibility = Visibility.Visible;
+
+            var panelGrid = new Grid();
+            panelGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            panelGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            // Header bar: filename + optional relative path/line badge + Copy + Close
+            var titleName = (_activeFileResult != null && _activeFileResult.Success && !string.IsNullOrWhiteSpace(_activeFileResult.Name))
+                ? _activeFileResult.Name
+                : (_activeFileRef != null && !string.IsNullOrWhiteSpace(_activeFileRef.Text) ? _activeFileRef.Text : "Arquivo");
+
+            var subtitleParts = new System.Collections.Generic.List<string>();
+            if (_activeFileResult != null && _activeFileResult.Success
+                && !string.IsNullOrWhiteSpace(_activeFileResult.Path)
+                && !string.Equals(_activeFileResult.Path, titleName, StringComparison.OrdinalIgnoreCase))
+            {
+                subtitleParts.Add(_activeFileResult.Path);
+            }
+            if (_activeFileRef != null && _activeFileRef.StartLine.HasValue)
+            {
+                var rangeLabel = _activeFileRef.EndLine.HasValue && _activeFileRef.EndLine.Value != _activeFileRef.StartLine.Value
+                    ? $"Linhas {_activeFileRef.StartLine.Value}–{_activeFileRef.EndLine.Value}"
+                    : $"Linha {_activeFileRef.StartLine.Value}";
+                subtitleParts.Add(rangeLabel);
+            }
+
+            var headerGrid = new Grid
+            {
+                Padding = new Thickness(16, 12, 10, 10),
+                BorderBrush = GetCardBorder(),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                ColumnSpacing = 8
+            };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var titleStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = titleName,
+                FontFamily = MonoFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = GetPrimaryBrush(),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            if (subtitleParts.Count > 0)
+            {
+                titleStack.Children.Add(new TextBlock
+                {
+                    Text = string.Join(" · ", subtitleParts),
+                    FontFamily = UiFont,
+                    FontSize = 11.5,
+                    Foreground = GetMutedBrush(),
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+            }
+            Grid.SetColumn(titleStack, 0);
+            headerGrid.Children.Add(titleStack);
+
+            var headerActions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            if (_activeFileResult != null && _activeFileResult.Success)
+            {
+                var contentToCopy = _activeFileResult.Content ?? string.Empty;
+                var copyBtn = new Button
+                {
+                    Content = "Copiar",
+                    FontFamily = UiFont,
+                    FontSize = 12,
+                    Padding = new Thickness(10, 4, 10, 4),
+                    MinHeight = 0,
+                    CornerRadius = new CornerRadius(6)
+                };
+                copyBtn.Click += async (_, __) =>
+                {
+                    try
+                    {
+                        if (MarkdownRichTextRenderer.CopyTextToClipboard(contentToCopy))
+                        {
+                            copyBtn.Content = "Copiado";
+                            copyBtn.IsEnabled = false;
+                            await Task.Delay(1500);
+                            copyBtn.Content = "Copiar";
+                            copyBtn.IsEnabled = true;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore if panel closed during confirmation
+                    }
+                };
+                headerActions.Children.Add(copyBtn);
+            }
+
+            var closeBtn = new Button
+            {
+                Width = 30,
+                Height = 30,
+                Padding = new Thickness(0),
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Content = new FontIcon
+                {
+                    Glyph = "\uE8BB",
+                    FontFamily = FluentIconFont,
+                    FontSize = 12,
+                    Foreground = GetMutedBrush()
+                }
+            };
+            ToolTipService.SetToolTip(closeBtn, "Fechar visualizador (Esc)");
+            closeBtn.Click += (_, __) => CloseFileViewer();
+            headerActions.Children.Add(closeBtn);
+
+            Grid.SetColumn(headerActions, 1);
+            headerGrid.Children.Add(headerActions);
+            Grid.SetRow(headerGrid, 0);
+            panelGrid.Children.Add(headerGrid);
+
+            // Body: loading, error, or read-only content
+            FrameworkElement bodyElement;
+            if (_isFileViewerLoading)
+            {
+                var loadingStack = new StackPanel
+                {
+                    Spacing = 12,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Padding = new Thickness(24)
+                };
+                loadingStack.Children.Add(new ProgressRing { IsActive = true, Width = 28, Height = 28 });
+                loadingStack.Children.Add(new TextBlock
+                {
+                    Text = "Carregando arquivo...",
+                    FontFamily = UiFont,
+                    FontSize = 13,
+                    Foreground = GetMutedBrush(),
+                    HorizontalAlignment = HorizontalAlignment.Center
+                });
+                bodyElement = loadingStack;
+            }
+            else if (_activeFileResult == null || !_activeFileResult.Success)
+            {
+                var errStack = new StackPanel
+                {
+                    Spacing = 12,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Padding = new Thickness(24)
+                };
+                errStack.Children.Add(new TextBlock
+                {
+                    Text = "Não foi possível visualizar este arquivo",
+                    FontFamily = UiFont,
+                    FontSize = 14,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = GetPrimaryBrush(),
+                    TextWrapping = TextWrapping.Wrap
+                });
+                errStack.Children.Add(new TextBlock
+                {
+                    Text = (_activeFileResult != null && !string.IsNullOrWhiteSpace(_activeFileResult.HumanError))
+                        ? _activeFileResult.HumanError
+                        : "Ocorreu um erro ao carregar o arquivo.",
+                    FontFamily = UiFont,
+                    FontSize = 13,
+                    Foreground = GetMutedBrush(),
+                    TextWrapping = TextWrapping.Wrap
+                });
+                var errActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                if (_activeFileResult != null && _activeFileResult.ErrorKind == WorkspaceFileErrorKind.Unavailable && _activeFileRef != null)
+                {
+                    var retryBtn = CreateAccentButton("Tentar novamente");
+                    var refToRetry = _activeFileRef;
+                    retryBtn.Click += (_, __) => OpenInternalFileReference(refToRetry);
+                    errActions.Children.Add(retryBtn);
+                }
+                var dismissBtn = new Button { Content = "Fechar" };
+                dismissBtn.Click += (_, __) => CloseFileViewer();
+                errActions.Children.Add(dismissBtn);
+                errStack.Children.Add(errActions);
+                bodyElement = errStack;
+            }
+            else
+            {
+                UIElement contentControl;
+                UIElement highlightTarget = null;
+                var ext = _activeFileResult.Extension ?? string.Empty;
+                var syntaxLang = MarkdownRichTextRenderer.MapExtensionToSyntaxLanguage(ext);
+
+                if (MarkdownRichTextRenderer.IsMarkdownExtension(ext))
+                {
+                    var currentDocPath = _activeFileResult.Path;
+                    contentControl = MarkdownRichTextRenderer.Render(
+                        _activeFileResult.Content,
+                        isDark,
+                        nestedRef => OpenInternalFileReferenceFromDocument(nestedRef, currentDocPath));
+                }
+                else if (!string.IsNullOrEmpty(syntaxLang) || (_activeFileRef != null && _activeFileRef.StartLine.HasValue))
+                {
+                    contentControl = MarkdownRichTextRenderer.RenderCodeDocument(
+                        _activeFileResult.Content,
+                        syntaxLang,
+                        isDark,
+                        _activeFileRef != null ? _activeFileRef.StartLine : null,
+                        _activeFileRef != null ? _activeFileRef.EndLine : null,
+                        out highlightTarget);
+                }
+                else
+                {
+                    contentControl = MarkdownRichTextRenderer.RenderPlainTextDocument(_activeFileResult.Content, isDark);
+                }
+
+                var padded = new Border
+                {
+                    Padding = new Thickness(16, 14, 16, 18),
+                    Child = contentControl
+                };
+                var viewerScroll = new ScrollViewer
+                {
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    Content = padded
+                };
+
+                if (highlightTarget != null)
+                {
+                    var targetToScroll = highlightTarget;
+                    RoutedEventHandler scrollOnLoaded = null;
+                    scrollOnLoaded = (_, __) =>
+                    {
+                        viewerScroll.Loaded -= scrollOnLoaded;
+                        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+                        {
+                            try
+                            {
+                                targetToScroll.StartBringIntoView(new BringIntoViewOptions
+                                {
+                                    VerticalAlignmentRatio = 0.25,
+                                    HorizontalAlignmentRatio = 0.0,
+                                    AnimationDesired = false
+                                });
+                            }
+                            catch
+                            {
+                                // Ignore if panel closed before layout settled
+                            }
+                        });
+                    };
+                    viewerScroll.Loaded += scrollOnLoaded;
+                }
+
+                bodyElement = viewerScroll;
+            }
+
+            Grid.SetRow(bodyElement, 1);
+            panelGrid.Children.Add(bodyElement);
+            _fileViewerHost.Child = panelGrid;
         }
 
         private StackPanel WrapWithTimestamp(Border bubble, DateTime timestamp, bool isUser)

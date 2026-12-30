@@ -889,6 +889,21 @@ namespace AukaiWindowsCore
             Status = ConnectionStatus.Disconnected;
         }
 
+        public async Task<WorkspaceFileResult> ReadWorkspaceFileAsync(string targetPath, CancellationToken ct = default(CancellationToken))
+        {
+            if (ActiveEndpoint == null || string.IsNullOrWhiteSpace(ActiveEndpoint.BaseUrl))
+            {
+                return new WorkspaceFileResult
+                {
+                    Success = false,
+                    ErrorKind = WorkspaceFileErrorKind.Unavailable,
+                    HumanError = "Não há um assistente conectado para abrir este arquivo."
+                };
+            }
+
+            return await _runtimeClient.ReadFileAsync(ActiveEndpoint.BaseUrl, targetPath, ct).ConfigureAwait(false);
+        }
+
         private async Task OpenAcpSessionAsync(AssistantEndpoint endpoint, CancellationToken ct, bool resumeLatestSession = true)
         {
             await CloseActiveSessionAsync().ConfigureAwait(false);
