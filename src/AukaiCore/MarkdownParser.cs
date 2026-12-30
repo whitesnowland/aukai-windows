@@ -41,6 +41,9 @@ namespace AukaiWindowsCore
         public MarkdownInlineKind Kind { get; set; }
         public string Text { get; set; }
         public string Url { get; set; }
+        public string FileTarget { get; set; }
+        public int? StartLine { get; set; }
+        public int? EndLine { get; set; }
 
         public MarkdownInlineSpan(MarkdownInlineKind kind, string text, string url = null)
         {
@@ -75,10 +78,31 @@ namespace AukaiWindowsCore
 
     public static class MarkdownParser
     {
+        private static string UnwrapAngleBrackets(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            var trimmed = raw.Trim();
+            if (trimmed.Length >= 2 && trimmed[0] == '<' && trimmed[trimmed.Length - 1] == '>')
+            {
+                trimmed = trimmed.Substring(1, trimmed.Length - 2).Trim();
+            }
+            return trimmed;
+        }
+
+        private static bool HasControlChars(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                if (char.IsControl(value[i])) return true;
+            }
+            return false;
+        }
+
         public static bool IsSafeWebUrl(string url)
         {
-            if (string.IsNullOrWhiteSpace(url)) return false;
-            var trimmed = url.Trim();
+            var trimmed = UnwrapAngleBrackets(url);
+            if (string.IsNullOrWhiteSpace(trimmed)) return false;
             for (int i = 0; i < trimmed.Length; i++)
             {
                 if (char.IsControl(trimmed[i]) || char.IsWhiteSpace(trimmed[i])) return false;
@@ -88,10 +112,127 @@ namespace AukaiWindowsCore
                 || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         }
 
+        public static bool ParseInternalFileTarget(string rawTarget, out string cleanTarget, out int? startLine, out int? endLine)
+        {
+            cleanTarget = null;
+            startLine = null;
+            endLine = null;
+            if (string.IsNullOrWhiteSpace(rawTarget) || HasControlChars(rawTarget)) return false;
+
+            var trimmed = UnwrapAngleBrackets(rawTarget);
+            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("#")) return false;
+
+            int hashIdx = trimmed.LastIndexOf('#');
+            if (hashIdx > 0)
+            {
+                var fragment = trimmed.Substring(hashIdx + 1).Trim();
+                if (TryParseLineFragment(fragment, out var s, out var e))
+                {
+                    startLine = s;
+                    endLine = e;
+                }
+                trimmed = trimmed.Substring(0, hashIdx).Trim();
+            }
+
+            if (string.IsNullOrWhiteSpace(trimmed)) return false;
+            cleanTarget = trimmed;
+            return true;
+        }
+
+        public static string ResolveRelativeFileTarget(string currentDocumentPath, string rawTarget)
+        {
+            if (string.IsNullOrWhiteSpace(rawTarget)) return rawTarget;
+            var target = rawTarget.Trim();
+            if (target.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
+                || target.StartsWith("/")
+                || target.StartsWith("\\"))
+            {
+                return target;
+            }
+            if (target.Length > 2 && char.IsLetter(target[0]) && target[1] == ':' && (target[2] == '/' || target[2] == '\\'))
+            {
+                return target;
+            }
+            if (string.IsNullOrWhiteSpace(currentDocumentPath)) return target;
+
+            var normalizedCurrent = currentDocumentPath.Replace('\\', '/');
+            int lastSlash = normalizedCurrent.LastIndexOf('/');
+            if (lastSlash <= 0) return target;
+
+            var baseDir = normalizedCurrent.Substring(0, lastSlash);
+            var combined = (baseDir + "/" + target.Replace('\\', '/')).Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            var stack = new List<string>();
+            foreach (var seg in combined)
+            {
+                if (seg == ".") continue;
+                if (seg == "..")
+                {
+                    if (stack.Count > 0 && stack[stack.Count - 1] != "..")
+                    {
+                        stack.RemoveAt(stack.Count - 1);
+                    }
+                    else
+                    {
+                        stack.Add("..");
+                    }
+                }
+                else
+                {
+                    stack.Add(seg);
+                }
+            }
+            return string.Join("/", stack);
+        }
+
+        private static bool TryParseLineFragment(string fragment, out int startLine, out int endLine)
+        {
+            startLine = 0;
+            endLine = 0;
+            if (string.IsNullOrWhiteSpace(fragment)) return false;
+
+            var f = fragment.Trim();
+            if (f[0] != 'L' && f[0] != 'l') return false;
+
+            int dashIdx = f.IndexOf('-');
+            if (dashIdx < 0)
+            {
+                if (int.TryParse(f.Substring(1), out var single) && single >= 1)
+                {
+                    startLine = single;
+                    endLine = single;
+                    return true;
+                }
+                return false;
+            }
+
+            var left = f.Substring(1, dashIdx - 1);
+            var right = f.Substring(dashIdx + 1);
+            if (right.Length > 0 && (right[0] == 'L' || right[0] == 'l'))
+            {
+                right = right.Substring(1);
+            }
+
+            if (int.TryParse(left, out var s) && s >= 1 && int.TryParse(right, out var e) && e >= 1)
+            {
+                if (e < s)
+                {
+                    var tmp = s;
+                    s = e;
+                    e = tmp;
+                }
+                startLine = s;
+                endLine = e;
+                return true;
+            }
+
+            return false;
+        }
+
         private static bool IsInternalFileReference(string target)
         {
-            if (string.IsNullOrWhiteSpace(target)) return false;
-            var trimmed = target.Trim();
+            if (string.IsNullOrWhiteSpace(target) || HasControlChars(target)) return false;
+            var trimmed = UnwrapAngleBrackets(target);
+            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("#")) return false;
             if (trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase)) return true;
 
             // Check if target starts with an explicit URI scheme (e.g., javascript:, data:, cmd:, mailto:)
@@ -427,11 +568,18 @@ namespace AukaiWindowsCore
                         flushPlain();
                         if (IsSafeWebUrl(target))
                         {
-                            spans.Add(new MarkdownInlineSpan(MarkdownInlineKind.WebLink, label, target.Trim()));
+                            spans.Add(new MarkdownInlineSpan(MarkdownInlineKind.WebLink, label, UnwrapAngleBrackets(target)));
                         }
                         else if (IsInternalFileReference(target))
                         {
-                            spans.Add(new MarkdownInlineSpan(MarkdownInlineKind.FileReference, label));
+                            var fileSpan = new MarkdownInlineSpan(MarkdownInlineKind.FileReference, label);
+                            if (ParseInternalFileTarget(target, out var cleanTarget, out var startLine, out var endLine))
+                            {
+                                fileSpan.FileTarget = cleanTarget;
+                                fileSpan.StartLine = startLine;
+                                fileSpan.EndLine = endLine;
+                            }
+                            spans.Add(fileSpan);
                         }
                         else
                         {
