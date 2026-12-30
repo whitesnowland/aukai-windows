@@ -4,9 +4,11 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 
 ---
 
-## Principais Capacidades (`v0.5.0`)
+## Principais Capacidades (`v0.6.0`)
 
-- **Renderização rica de texto base (Markdown) no chat (`chat-text-rendering`):** títulos H1–H6, negrito/itálico/negrito+itálico, tachado, listas ordenadas com numeração real, listas aninhadas, checklists (`☐`/`☑`), citações em bloco, divisórias, tabelas estruturadas em largura total com scroll horizontal, blocos de código com destaque de sintaxe (*syntax highlighting* em tema Claro e Escuro) e botão **Copiar** (*"Copiado"*), links web `http/https` clicáveis e referências internas `file://` em rótulo neutro não clicável.
+- **Visualizador integrado de arquivos internos (`internal-file-viewer`):** referências a arquivos internos citadas pelo assistente (como `soul.md`, `memory.md` ou arquivos de código com `#L10-L20`) são clicáveis — no chat, em tabelas, no histórico e dentro de outros Markdowns abertos — abrindo um painel lateral somente leitura ao lado da conversa (preservando conversa e rascunho) com botão **Copiar**, fechar (`×` / `Esc`), Markdown formatado, código em bandas O(1) com seleção multi-linha + destaque de sintaxe + foco no intervalo de linhas, e tratamento seguro de erros em temas Claro e Escuro.
+
+- **Renderização rica de texto base (Markdown) no chat (`chat-text-rendering`):** títulos H1–H6, negrito/itálico/negrito+itálico, tachado, listas ordenadas com numeração real, listas aninhadas, checklists (`☐`/`☑`), citações em bloco, divisórias, tabelas estruturadas em largura total com scroll horizontal, blocos de código com destaque de sintaxe (*syntax highlighting* em tema Claro e Escuro) e botão **Copiar** (*"Copiado"*) e links web `http/https` clicáveis.
 
 - **Conversa única contínua e reconexão automática (`continuous-assistant-session`):** após a primeira conexão no onboarding, lembra a escolha em `%LOCALAPPDATA%\Aukai\config.json` (sem tokens/credenciais), pula o onboarding nas aberturas seguintes e retoma silenciosamente a última conversa do runtime via `session/list` + `session/load`, exibindo inicialmente as **10 últimas mensagens** e carregando **mais 10** a cada scroll até o topo.
 
@@ -42,6 +44,6 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 # Executar o aplicativo nativo WinUI 3
 .\dist\Aukai.exe
 
-# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 101 casos BDD)
+# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 115 casos BDD)
 .\tests\verify-windows-app.ps1
 ```
