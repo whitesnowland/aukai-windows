@@ -14,6 +14,7 @@ namespace AukaiWindowsCore
         Task<LoginStartResult> StartLoginAsync(string baseUrl, CancellationToken ct);
         Task<LoginCodeResult> SubmitLoginCodeAsync(string baseUrl, string code, CancellationToken ct);
         Task CancelLoginAsync(string baseUrl, CancellationToken ct);
+        Task<WorkspaceFileResult> ReadFileAsync(string baseUrl, string path, CancellationToken ct);
     }
 
     public class RuntimeClient : IRuntimeClient, IDisposable
@@ -49,6 +50,7 @@ namespace AukaiWindowsCore
                     Version = GetString(root, "version"),
                     Protocol = GetString(root, "protocol"),
                     AcpPath = GetString(root, "acp_path"),
+                    FilesPath = GetString(root, "files_path"),
                     Authenticated = GetBool(root, "authenticated"),
                     ActiveSessions = GetInt(root, "active_sessions"),
                     PermissionLevel = GetString(root, "permission_level"),
@@ -132,6 +134,166 @@ namespace AukaiWindowsCore
             {
                 // Best-effort cancellation
             }
+        }
+
+        public async Task<WorkspaceFileResult> ReadFileAsync(string baseUrl, string path, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                return new WorkspaceFileResult
+                {
+                    Success = false,
+                    ErrorKind = WorkspaceFileErrorKind.Unavailable,
+                    HumanError = "Não há um assistente conectado para abrir este arquivo."
+                };
+            }
+
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return new WorkspaceFileResult
+                {
+                    Success = false,
+                    ErrorKind = WorkspaceFileErrorKind.InvalidPath,
+                    HumanError = "Referência de arquivo inválida."
+                };
+            }
+
+            try
+            {
+                var url = baseUrl.TrimEnd('/') + "/files?path=" + Uri.EscapeDataString(path.Trim());
+                using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+                var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+
+                JsonDocument doc = null;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(body))
+                    {
+                        doc = JsonDocument.Parse(body);
+                    }
+                }
+                catch
+                {
+                    doc = null;
+                }
+
+                using (doc)
+                {
+                    var root = doc != null ? doc.RootElement : default(JsonElement);
+                    var errorCode = doc != null ? GetString(root, "error") : null;
+
+                    if (resp.IsSuccessStatusCode && doc != null && root.ValueKind == JsonValueKind.Object)
+                    {
+                        return new WorkspaceFileResult
+                        {
+                            Success = true,
+                            Path = GetString(root, "path") ?? path.Trim(),
+                            Name = GetString(root, "name") ?? path.Trim(),
+                            Extension = GetString(root, "extension") ?? string.Empty,
+                            SizeBytes = GetLong(root, "size_bytes"),
+                            Content = GetString(root, "content") ?? string.Empty,
+                            ErrorKind = WorkspaceFileErrorKind.None
+                        };
+                    }
+
+                    int statusCode = (int)resp.StatusCode;
+                    if (statusCode == 403)
+                    {
+                        return new WorkspaceFileResult
+                        {
+                            Success = false,
+                            ErrorKind = WorkspaceFileErrorKind.Forbidden,
+                            HumanError = "Este arquivo está fora da área autorizada do assistente e não pode ser visualizado."
+                        };
+                    }
+
+                    if (statusCode == 404)
+                    {
+                        if (string.Equals(errorCode, "not_found", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return new WorkspaceFileResult
+                            {
+                                Success = false,
+                                ErrorKind = WorkspaceFileErrorKind.NotFound,
+                                HumanError = "Arquivo não encontrado. Ele pode ter sido renomeado ou removido."
+                            };
+                        }
+
+                        return new WorkspaceFileResult
+                        {
+                            Success = false,
+                            ErrorKind = WorkspaceFileErrorKind.UnsupportedRuntime,
+                            HumanError = "A versão atual da runtime do assistente ainda não suporta visualização de arquivos internos."
+                        };
+                    }
+
+                    if (statusCode == 413)
+                    {
+                        return new WorkspaceFileResult
+                        {
+                            Success = false,
+                            ErrorKind = WorkspaceFileErrorKind.TooLarge,
+                            HumanError = "Este arquivo ultrapassa o limite seguro para visualização direta."
+                        };
+                    }
+
+                    if (statusCode == 415)
+                    {
+                        return new WorkspaceFileResult
+                        {
+                            Success = false,
+                            ErrorKind = WorkspaceFileErrorKind.BinaryNotSupported,
+                            HumanError = "Este tipo de arquivo não é textual e não pode ser exibido diretamente."
+                        };
+                    }
+
+                    if (statusCode == 400)
+                    {
+                        return new WorkspaceFileResult
+                        {
+                            Success = false,
+                            ErrorKind = WorkspaceFileErrorKind.InvalidPath,
+                            HumanError = "Referência de arquivo inválida."
+                        };
+                    }
+
+                    return new WorkspaceFileResult
+                    {
+                        Success = false,
+                        ErrorKind = WorkspaceFileErrorKind.Unavailable,
+                        HumanError = "Não foi possível carregar o arquivo no momento."
+                    };
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (ct.IsCancellationRequested) throw;
+                return new WorkspaceFileResult
+                {
+                    Success = false,
+                    ErrorKind = WorkspaceFileErrorKind.Unavailable,
+                    HumanError = "O assistente demorou muito para responder ao carregar o arquivo."
+                };
+            }
+            catch
+            {
+                return new WorkspaceFileResult
+                {
+                    Success = false,
+                    ErrorKind = WorkspaceFileErrorKind.Unavailable,
+                    HumanError = "Não foi possível carregar o arquivo porque o assistente está indisponível no momento."
+                };
+            }
+        }
+
+        private static long GetLong(JsonElement root, string key)
+        {
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty(key, out var val))
+            {
+                if (val.ValueKind == JsonValueKind.Number && val.TryGetInt64(out var num)) return num;
+                if (val.ValueKind == JsonValueKind.String && long.TryParse(val.GetString(), out var parsed)) return parsed;
+            }
+            return 0;
         }
 
         private static string GetString(JsonElement root, string key)

@@ -105,6 +105,7 @@ namespace AukaiWindowsCore
         public string Version { get; set; }
         public string Protocol { get; set; }
         public string AcpPath { get; set; }
+        public string FilesPath { get; set; }
         public bool Authenticated { get; set; }
         public int ActiveSessions { get; set; }
         public string PermissionLevel { get; set; }
@@ -227,5 +228,29 @@ namespace AukaiWindowsCore
         public bool Cancelled { get; set; }
         public string HumanError { get; set; }
         public string TechnicalDetails { get; set; }
+    }
+
+    public enum WorkspaceFileErrorKind
+    {
+        None,
+        NotFound,
+        Forbidden,
+        TooLarge,
+        BinaryNotSupported,
+        InvalidPath,
+        Unavailable,
+        UnsupportedRuntime
+    }
+
+    public class WorkspaceFileResult
+    {
+        public bool Success { get; set; }
+        public string Path { get; set; }
+        public string Name { get; set; }
+        public string Extension { get; set; }
+        public long SizeBytes { get; set; }
+        public string Content { get; set; }
+        public WorkspaceFileErrorKind ErrorKind { get; set; }
+        public string HumanError { get; set; }
     }
 }
