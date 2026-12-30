@@ -174,6 +174,9 @@ namespace AukaiCoreTests
         public string ExpectedLoginCode = "CODE-OK-777";
         public string NextReply = "Olá! Qual nome você gostaria de me dar?";
         public List<MockStoredSession> StoredSessions { get; } = new List<MockStoredSession>();
+        public Dictionary<string, string> WorkspaceFiles { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> FileStatusOverrides { get; } = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        public bool SupportFilesEndpoint { get; set; } = true;
 
         public InMemoryMockRuntimeServer()
         {
@@ -215,7 +218,10 @@ namespace AukaiCoreTests
                 var lines = reqText.Split(new[] { "\r\n" }, StringSplitOptions.None);
                 var parts = lines[0].Split(' ');
                 var method = parts[0];
-                var path = parts[1];
+                var rawTarget = parts[1];
+                var qIdx = rawTarget.IndexOf('?');
+                var path = qIdx >= 0 ? rawTarget.Substring(0, qIdx) : rawTarget;
+                var query = qIdx >= 0 ? rawTarget.Substring(qIdx + 1) : string.Empty;
 
                 var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 1; i < lines.Length; i++)
@@ -250,10 +256,102 @@ namespace AukaiCoreTests
                         { "version", "0.3.0" },
                         { "protocol", "acp" },
                         { "acp_path", "/acp" },
+                        { "files_path", SupportFilesEndpoint ? "/files" : null },
                         { "authenticated", Authenticated },
                         { "active_sessions", ActiveSessions },
                         { "permission_level", "balanced" },
                         { "tailscale_connected", false }
+                    }, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (path == "/files" && SupportFilesEndpoint)
+                {
+                    if (method != "GET")
+                    {
+                        await WriteJsonResponseAsync(stream, 405, "Method Not Allowed", new Dictionary<string, object>
+                        {
+                            { "error", "method_not_allowed" },
+                            { "message", "Only GET is allowed." }
+                        }, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    string fileParam = null;
+                    foreach (var kv in query.Split('&'))
+                    {
+                        var eq = kv.IndexOf('=');
+                        if (eq > 0 && string.Equals(kv.Substring(0, eq), "path", StringComparison.OrdinalIgnoreCase))
+                        {
+                            fileParam = Uri.UnescapeDataString(kv.Substring(eq + 1).Replace("+", " "));
+                            break;
+                        }
+                    }
+
+                    if (string.IsNullOrWhiteSpace(fileParam))
+                    {
+                        await WriteJsonResponseAsync(stream, 400, "Bad Request", new Dictionary<string, object>
+                        {
+                            { "error", "invalid_path" },
+                            { "message", "Missing path" }
+                        }, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (FileStatusOverrides.TryGetValue(fileParam, out var forcedStatus))
+                    {
+                        var errCode = forcedStatus switch
+                        {
+                            403 => "forbidden",
+                            413 => "file_too_large",
+                            415 => "binary_not_supported",
+                            400 => "invalid_path",
+                            _ => "not_found"
+                        };
+                        await WriteJsonResponseAsync(stream, forcedStatus, "Error", new Dictionary<string, object>
+                        {
+                            { "error", errCode },
+                            { "message", "Simulated error" }
+                        }, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var lookupKey = fileParam;
+                    if (lookupKey.StartsWith("file:///home/aukai/assistant/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lookupKey = lookupKey.Substring("file:///home/aukai/assistant/".Length);
+                    }
+
+                    if (lookupKey.Contains("..") || lookupKey.StartsWith("/etc/", StringComparison.OrdinalIgnoreCase) || lookupKey.Contains(".gemini"))
+                    {
+                        await WriteJsonResponseAsync(stream, 403, "Forbidden", new Dictionary<string, object>
+                        {
+                            { "error", "forbidden" },
+                            { "message", "Forbidden" }
+                        }, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (WorkspaceFiles.TryGetValue(lookupKey, out var fileContent))
+                    {
+                        var name = Path.GetFileName(lookupKey);
+                        var ext = Path.GetExtension(name).ToLowerInvariant();
+                        await WriteJsonResponseAsync(stream, 200, "OK", new Dictionary<string, object>
+                        {
+                            { "path", lookupKey.Replace('\\', '/') },
+                            { "name", name },
+                            { "extension", ext },
+                            { "size_bytes", Encoding.UTF8.GetByteCount(fileContent) },
+                            { "encoding", "utf-8" },
+                            { "content", fileContent }
+                        }, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    await WriteJsonResponseAsync(stream, 404, "Not Found", new Dictionary<string, object>
+                    {
+                        { "error", "not_found" },
+                        { "message", "File not found." }
                     }, ct).ConfigureAwait(false);
                     return;
                 }
@@ -658,6 +756,7 @@ namespace AukaiCoreTests
             await TestDesktopOnboardingScenariosAsync();
             await TestContinuousAssistantSessionScenariosAsync();
             TestChatTextRenderingScenarios();
+            await TestInternalFileViewerScenariosAsync();
 
             Console.WriteLine($"\nResultado AukaiCore.Tests: {_passed} passou, {_failed} falhou.");
             return _failed == 0 ? 0 : 1;
@@ -1599,6 +1698,120 @@ namespace AukaiCoreTests
                 && extraLinks.Exists(s => s.Kind == MarkdownInlineKind.WebLink && s.Url == "https://example.org/a")
                 && !extraLinks.Exists(s => s.Kind == MarkdownInlineKind.WebLink && ((s.Url ?? string.Empty).StartsWith("data:") || (s.Url ?? string.Empty).StartsWith("vbscript:") || (s.Url ?? string.Empty).StartsWith("ms-settings:"))),
                 "Chat Text Scenario 4 & 5: parenteses balanceados, URL entre <> e esquemas data/vbscript/ms-settings tratados com seguranca");
+        }
+
+        private static async Task TestInternalFileViewerScenariosAsync()
+        {
+            // Scenario 1 & 2 & 8: Parse FileTarget + #L10-L20 while preserving WebLink and blocking unsafe schemes
+            var parsed = MarkdownParser.ParseInlines(
+                "Editei [soul.md](file:///home/aukai/assistant/soul.md), [script.py](file:///home/aukai/assistant/src/script.py#L10-L20), [app.cs](src/app.cs#L42), [Docs](https://example.com) e [bad](javascript:alert(1)).");
+
+            var soulSpan = parsed.Find(s => s.Kind == MarkdownInlineKind.FileReference && s.Text == "soul.md");
+            Assert(soulSpan != null && soulSpan.Url == null && soulSpan.FileTarget == "file:///home/aukai/assistant/soul.md" && !soulSpan.StartLine.HasValue,
+                "Internal Viewer Scenario 1: FileReference preserva FileTarget sem vazar em Url");
+
+            var pySpan = parsed.Find(s => s.Kind == MarkdownInlineKind.FileReference && s.Text == "script.py");
+            Assert(pySpan != null && pySpan.Url == null && pySpan.FileTarget == "file:///home/aukai/assistant/src/script.py" && pySpan.StartLine == 10 && pySpan.EndLine == 20,
+                "Internal Viewer Scenario 2: FileReference extrai intervalo #L10-L20");
+
+            var csSpan = parsed.Find(s => s.Kind == MarkdownInlineKind.FileReference && s.Text == "app.cs");
+            Assert(csSpan != null && csSpan.FileTarget == "src/app.cs" && csSpan.StartLine == 42 && csSpan.EndLine == 42,
+                "Internal Viewer Scenario 2: FileReference extrai linha unica #L42");
+
+            var webSpan = parsed.Find(s => s.Kind == MarkdownInlineKind.WebLink && s.Text == "Docs");
+            var unsafeSpan = parsed.Find(s => s.Text == "bad");
+            Assert(webSpan != null && webSpan.Url == "https://example.com" && unsafeSpan != null && unsafeSpan.Kind == MarkdownInlineKind.Plain && unsafeSpan.FileTarget == null && unsafeSpan.Url == null,
+                "Internal Viewer Scenario 8: link web preservado e esquema inseguro permanece inerte");
+
+            // Regression tests: angle-bracketed unsafe schemes, angle-bracketed web URLs, #heading anchors, and nested .md relative paths
+            var edgeLinks = MarkdownParser.ParseInlines(
+                "[Js](<javascript:alert(1)>) [Cmd](<cmd:calc>) [Data](<data:text/html,hi>) [OkWeb](<https://example.org/ok>) [Secao](#intro) [Spec](docs/spec.md#regras)");
+            Assert(edgeLinks.Exists(s => s.Kind == MarkdownInlineKind.Plain && s.Text == "Js" && s.FileTarget == null && s.Url == null)
+                && edgeLinks.Exists(s => s.Kind == MarkdownInlineKind.Plain && s.Text == "Cmd" && s.FileTarget == null && s.Url == null)
+                && edgeLinks.Exists(s => s.Kind == MarkdownInlineKind.Plain && s.Text == "Data" && s.FileTarget == null && s.Url == null),
+                "Internal Viewer Security: esquemas inseguros entre <> permanecem Plain inertes");
+            Assert(edgeLinks.Exists(s => s.Kind == MarkdownInlineKind.WebLink && s.Text == "OkWeb" && s.Url == "https://example.org/ok")
+                && edgeLinks.Exists(s => s.Kind == MarkdownInlineKind.Plain && s.Text == "Secao" && s.FileTarget == null)
+                && edgeLinks.Exists(s => s.Kind == MarkdownInlineKind.FileReference && s.Text == "Spec" && s.FileTarget == "docs/spec.md" && !s.StartLine.HasValue),
+                "Internal Viewer BR-03: link web entre <>, ancora #intro inerte e fragmento #heading removido");
+            Assert(MarkdownParser.ResolveRelativeFileTarget("docs/specs/internal-file-viewer.md", "chat-text-rendering.md") == "docs/specs/chat-text-rendering.md"
+                && MarkdownParser.ResolveRelativeFileTarget("memory/sub/notas.md", "../../soul.md") == "soul.md",
+                "Internal Viewer BR-03: caminhos relativos em documentos Markdown resolvem a partir da pasta do documento aberto");
+
+            // End-to-end against in-memory HTTP runtime server (local & remote endpoints)
+            var tmpPrefs = Path.Combine(Path.GetTempPath(), "aukai-viewer-" + Guid.NewGuid().ToString("N") + ".json");
+            using (var runtimeClient = new RuntimeClient())
+            using (var mockServer = new InMemoryMockRuntimeServer { Authenticated = true })
+            {
+                mockServer.WorkspaceFiles["soul.md"] = "# Soul\nIdentidade do assistente.";
+                mockServer.WorkspaceFiles["src/script.py"] = "def run():\n    return 42\n";
+                mockServer.FileStatusOverrides["huge.log"] = 413;
+                mockServer.FileStatusOverrides["photo.png"] = 415;
+
+                var health = await runtimeClient.CheckHealthAsync(mockServer.BaseUrl, TimeSpan.FromSeconds(2), CancellationToken.None);
+                Assert(health != null && health.FilesPath == "/files",
+                    "Internal Viewer: RuntimeClient identifica files_path em /health");
+
+                var prefs = new PreferencesStore(tmpPrefs);
+                var runner = new FakeProcessRunner();
+                var env = new LocalEnvironmentManager(runner, runtimeClient, runtimeDir: "C:\\fake", port: mockServer.Port);
+                var discovery = new DiscoveryService(runtimeClient, Array.Empty<DiscoveryCandidate>());
+                var ctrl = new AppController(prefs, runtimeClient, discovery, env);
+
+                try
+                {
+                    // Connect to remote-like endpoint (Scenario 7 consistency)
+                    var ep = new AssistantEndpoint
+                    {
+                        BaseUrl = mockServer.BaseUrl,
+                        DisplayName = "Aukai (Remoto)",
+                        Origin = RuntimeOrigin.PrivateNetwork,
+                        Health = health
+                    };
+                    await ctrl.ConnectToEndpointAsync(ep);
+                    await ctrl.SendChatMessageAsync("Ola");
+                    int msgCountBefore = ctrl.GetMessagesSnapshot().Count;
+
+                    // Scenario 1: Open Markdown file via file:// target
+                    var mdRes = await ctrl.ReadWorkspaceFileAsync(soulSpan.FileTarget);
+                    Assert(mdRes.Success && mdRes.Name == "soul.md" && mdRes.Extension == ".md" && mdRes.Content.Contains("Identidade"),
+                        "Internal Viewer Scenario 1: leitura de soul.md retorna Markdown completo");
+
+                    // Scenario 3: Switch to second file without losing chat messages or connection
+                    var pyRes = await ctrl.ReadWorkspaceFileAsync(pySpan.FileTarget);
+                    Assert(pyRes.Success && pyRes.Name == "script.py" && pyRes.Extension == ".py" && ctrl.GetMessagesSnapshot().Count == msgCountBefore && ctrl.Status == ConnectionStatus.Online,
+                        "Internal Viewer Scenario 3 & 7: trocar arquivo preserva conversa, historico e sessao ativa");
+
+                    // Scenario 4: Missing file
+                    var missingRes = await ctrl.ReadWorkspaceFileAsync("memory/removido.md");
+                    Assert(!missingRes.Success && missingRes.ErrorKind == WorkspaceFileErrorKind.NotFound && !string.IsNullOrWhiteSpace(missingRes.HumanError),
+                        "Internal Viewer Scenario 4: arquivo inexistente retorna NotFound com mensagem clara");
+
+                    // Scenario 5: Access outside workspace blocked
+                    var forbiddenRes = await ctrl.ReadWorkspaceFileAsync("../etc/passwd");
+                    Assert(!forbiddenRes.Success && forbiddenRes.ErrorKind == WorkspaceFileErrorKind.Forbidden && !forbiddenRes.HumanError.Contains("/etc/passwd"),
+                        "Internal Viewer Scenario 5: tentativa fora da area autorizada retorna Forbidden sem vazar caminho");
+
+                    // Scenario 6: Oversized and binary files
+                    var bigRes = await ctrl.ReadWorkspaceFileAsync("huge.log");
+                    var binRes = await ctrl.ReadWorkspaceFileAsync("photo.png");
+                    Assert(!bigRes.Success && bigRes.ErrorKind == WorkspaceFileErrorKind.TooLarge
+                        && !binRes.Success && binRes.ErrorKind == WorkspaceFileErrorKind.BinaryNotSupported,
+                        "Internal Viewer Scenario 6: arquivo acima do limite (413) e binario (415) tratados com clareza");
+
+                    // Unsupported older runtime fallback (endpoint /files returns generic 404)
+                    mockServer.SupportFilesEndpoint = false;
+                    var oldRes = await ctrl.ReadWorkspaceFileAsync("soul.md");
+                    Assert(!oldRes.Success && oldRes.ErrorKind == WorkspaceFileErrorKind.UnsupportedRuntime,
+                        "Internal Viewer: runtime antiga sem /files informa necessidade de atualizacao");
+
+                    await ctrl.ShutdownAsync();
+                }
+                finally
+                {
+                    if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
+                }
+            }
         }
     }
 }
