@@ -6,6 +6,14 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e es
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- Renderização completa de texto base (Markdown) no chat (`chat-text-rendering`: `BR-01`–`BR-07`): títulos H1–H6, negrito/itálico/negrito+itálico, tachado, listas ordenadas com numeração real, listas aninhadas, checklists (`☐`/`☑`), citações em bloco, linhas divisórias e tabelas estruturadas em largura total com formatação inline e scroll horizontal.
+- Blocos de código com rótulo da linguagem, destaque de sintaxe (*syntax highlighting* leve em C# puro em `src/AukaiCore/SyntaxHighlighter.cs` com paletas Claro/Escuro), scroll horizontal e botão **Copiar** com confirmação visual *"Copiado"*.
+- Classificação segura de links: URLs `http://`/`https://` clicáveis no navegador padrão, referências internas `file://` exibidas apenas pelo rótulo limpo neutro não clicável (sem expor caminhos do container) e esquemas inseguros inertes.
+- 25 novos casos BDD em `tests/AukaiCore.Tests/Program.cs` cobrindo `Scenario 1`–`Scenario 7` de `chat-text-rendering` (total de 101 verificações automatizadas).
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
