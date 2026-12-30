@@ -4,7 +4,9 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 
 ---
 
-## Principais Capacidades (`v0.4.0`)
+## Principais Capacidades (`v0.5.0`)
+
+- **Renderização rica de texto base (Markdown) no chat (`chat-text-rendering`):** títulos H1–H6, negrito/itálico/negrito+itálico, tachado, listas ordenadas com numeração real, listas aninhadas, checklists (`☐`/`☑`), citações em bloco, divisórias, tabelas estruturadas em largura total com scroll horizontal, blocos de código com destaque de sintaxe (*syntax highlighting* em tema Claro e Escuro) e botão **Copiar** (*"Copiado"*), links web `http/https` clicáveis e referências internas `file://` em rótulo neutro não clicável.
 
 - **Conversa única contínua e reconexão automática (`continuous-assistant-session`):** após a primeira conexão no onboarding, lembra a escolha em `%LOCALAPPDATA%\Aukai\config.json` (sem tokens/credenciais), pula o onboarding nas aberturas seguintes e retoma silenciosamente a última conversa do runtime via `session/list` + `session/load`, exibindo inicialmente as **10 últimas mensagens** e carregando **mais 10** a cada scroll até o topo.
 
@@ -40,6 +42,6 @@ Interface nativa moderna para **Windows 10 (1809+) e Windows 11** em **C# (.NET 
 # Executar o aplicativo nativo WinUI 3
 .\dist\Aukai.exe
 
-# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 76 casos BDD)
+# Executar a suíte completa de verificação (manifesto MSIX + build WinUI 3 + 101 casos BDD)
 .\tests\verify-windows-app.ps1
 ```

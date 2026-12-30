@@ -657,6 +657,7 @@ namespace AukaiCoreTests
             await TestScenario11And12ConcurrentInterfacesAndGracefulShutdownAsync();
             await TestDesktopOnboardingScenariosAsync();
             await TestContinuousAssistantSessionScenariosAsync();
+            TestChatTextRenderingScenarios();
 
             Console.WriteLine($"\nResultado AukaiCore.Tests: {_passed} passou, {_failed} falhou.");
             return _failed == 0 ? 0 : 1;
@@ -1419,6 +1420,185 @@ namespace AukaiCoreTests
                 if (File.Exists(tmpPrefs)) File.Delete(tmpPrefs);
                 if (File.Exists(tmpPrefsOtherClient)) File.Delete(tmpPrefsOtherClient);
             }
+        }
+
+        private static void TestChatTextRenderingScenarios()
+        {
+            // Scenario 1: Headings H1-H6, bold, italic, bold+italic, strikethrough, inline code, snake_case, ordered/nested lists, checklists, blockquotes, dividers
+            var md1 = string.Join("\n", new[]
+            {
+                "# H1",
+                "###### H6",
+                "Texto **negrito**, *italico*, ***ambos***, ~~tachado~~, `code` e snake_case_ok.",
+                "- Item raiz",
+                "  - Subitem aninhado",
+                "1. Primeiro",
+                "2. Segundo",
+                "- [ ] Pendente",
+                "- [x] Concluido",
+                "> Primeira linha citada",
+                "> Segunda linha com **destaque**",
+                "---"
+            });
+            var b1 = MarkdownParser.ParseBlocks(md1);
+            Assert(b1.Exists(b => b.Kind == MarkdownBlockKind.Heading && b.Level == 1)
+                && b1.Exists(b => b.Kind == MarkdownBlockKind.Heading && b.Level == 6),
+                "Chat Text Scenario 1: reconhece hierarquia de titulos H1 ate H6");
+
+            var para = b1.Find(b => b.Kind == MarkdownBlockKind.Paragraph);
+            Assert(para != null
+                && para.Inlines.Exists(s => s.Kind == MarkdownInlineKind.Bold && s.Text == "negrito")
+                && para.Inlines.Exists(s => s.Kind == MarkdownInlineKind.Italic && s.Text == "italico")
+                && para.Inlines.Exists(s => s.Kind == MarkdownInlineKind.BoldItalic && s.Text == "ambos")
+                && para.Inlines.Exists(s => s.Kind == MarkdownInlineKind.Strikethrough && s.Text == "tachado")
+                && para.Inlines.Exists(s => s.Kind == MarkdownInlineKind.Code && s.Text == "code")
+                && para.Inlines.Exists(s => s.Kind == MarkdownInlineKind.Plain && s.Text.Contains("snake_case_ok")),
+                "Chat Text Scenario 1: parseia enfases inline preservando snake_case");
+
+            Assert(b1.Exists(b => b.Kind == MarkdownBlockKind.BulletItem && b.IndentLevel == 0)
+                && b1.Exists(b => b.Kind == MarkdownBlockKind.BulletItem && b.IndentLevel == 1),
+                "Chat Text Scenario 1: preserva recuo em listas aninhadas");
+
+            var numItems = b1.FindAll(b => b.Kind == MarkdownBlockKind.NumberedItem);
+            Assert(numItems.Count == 2 && numItems[0].NumberLabel == "1." && numItems[1].NumberLabel == "2.",
+                "Chat Text Scenario 1: preserva numeracao real em listas ordenadas");
+
+            var checks = b1.FindAll(b => b.Kind == MarkdownBlockKind.ChecklistItem);
+            Assert(checks.Count == 2 && !checks[0].IsChecked && checks[1].IsChecked,
+                "Chat Text Scenario 1: reconhece checklists marcados e desmarcados");
+
+            var quote = b1.Find(b => b.Kind == MarkdownBlockKind.Blockquote);
+            Assert(quote != null && quote.RawText.Contains("Primeira linha") && quote.Inlines.Exists(s => s.Kind == MarkdownInlineKind.Bold && s.Text == "destaque"),
+                "Chat Text Scenario 1: agrupa citacoes em bloco com formatacao inline");
+            Assert(b1.Exists(b => b.Kind == MarkdownBlockKind.HorizontalRule),
+                "Chat Text Scenario 1: reconhece linha divisoria horizontal");
+
+            // Scenario 2: Structured Markdown table with alignments, inline formatting, and malformed fallback
+            var mdTable = string.Join("\n", new[]
+            {
+                "| Nome | Tipo | Link |",
+                "| :--- | :---: | ---: |",
+                "| **Aukai** | `core` | [Docs](https://example.com) |",
+                "| [soul.md](file:///home/aukai/assistant/soul.md) | `md` | ok |"
+            });
+            var tbBlocks = MarkdownParser.ParseBlocks(mdTable);
+            Assert(tbBlocks.Count == 1 && tbBlocks[0].Kind == MarkdownBlockKind.Table
+                && tbBlocks[0].TableHeaders.Count == 3
+                && tbBlocks[0].TableRows.Count == 2
+                && tbBlocks[0].TableAlignments[1] == MarkdownTableAlignment.Center
+                && tbBlocks[0].TableAlignments[2] == MarkdownTableAlignment.Right,
+                "Chat Text Scenario 2: parseia tabela estruturada com cabecalho, linhas e alinhamentos");
+            Assert(tbBlocks[0].TableRows[0][0].Exists(s => s.Kind == MarkdownInlineKind.Bold && s.Text == "Aukai")
+                && tbBlocks[0].TableRows[0][2].Exists(s => s.Kind == MarkdownInlineKind.WebLink && s.Url == "https://example.com")
+                && tbBlocks[0].TableRows[1][0].Exists(s => s.Kind == MarkdownInlineKind.FileReference && s.Text == "soul.md" && s.Url == null),
+                "Chat Text Scenario 2: celulas da tabela preservam formatacao inline e classificacao segura de links");
+
+            // Malformed/incomplete table degrades safely as paragraph
+            var partialTable = "| Col A | Col B |\n| sem separador | ainda |";
+            var ptBlocks = MarkdownParser.ParseBlocks(partialTable);
+            Assert(ptBlocks.Count == 1 && ptBlocks[0].Kind == MarkdownBlockKind.Paragraph && ptBlocks[0].RawText.Contains("Col A"),
+                "Chat Text Scenario 6: tabela incompleta degrada com seguranca sem travar nem esconder texto");
+
+            // Scenario 3: Code blocks with language, exact indentation, unclosed streaming fallback, and SyntaxHighlighter
+            var mdCode = "```python\n# comentario\ndef hello(n):\n    return \"oi \" + str(42)\n```";
+            var codeBlocks = MarkdownParser.ParseBlocks(mdCode);
+            Assert(codeBlocks.Count == 1
+                && codeBlocks[0].Kind == MarkdownBlockKind.CodeBlock
+                && codeBlocks[0].Language == "python"
+                && codeBlocks[0].RawText.Contains("    return \"oi \" + str(42)"),
+                "Chat Text Scenario 3: extrai linguagem e preserva indentacao exata em blocos de codigo");
+
+            var pyTokens = SyntaxHighlighter.Tokenize(codeBlocks[0].RawText, "python");
+            var pyJoined = string.Concat(pyTokens.ConvertAll(t => t.Text));
+            Assert(pyJoined == codeBlocks[0].RawText
+                && pyTokens.Exists(t => t.Kind == SyntaxTokenKind.Comment)
+                && pyTokens.Exists(t => t.Kind == SyntaxTokenKind.Keyword && t.Text == "def")
+                && pyTokens.Exists(t => t.Kind == SyntaxTokenKind.String && t.Text == "\"oi \"")
+                && pyTokens.Exists(t => t.Kind == SyntaxTokenKind.Number && t.Text == "42"),
+                "Chat Text Scenario 3: SyntaxHighlighter tokeniza Python com reconstrucao 100% fiel");
+
+            var jsonSample = "{\"ok\": true, \"count\": 10}";
+            var jsonTokens = SyntaxHighlighter.Tokenize(jsonSample, "json");
+            Assert(string.Concat(jsonTokens.ConvertAll(t => t.Text)) == jsonSample
+                && jsonTokens.Exists(t => t.Kind == SyntaxTokenKind.TypeOrIdentifier && t.Text == "\"ok\"")
+                && jsonTokens.Exists(t => t.Kind == SyntaxTokenKind.Keyword && t.Text == "true")
+                && jsonTokens.Exists(t => t.Kind == SyntaxTokenKind.Number && t.Text == "10"),
+                "Chat Text Scenario 3: SyntaxHighlighter tokeniza chaves, booleanos e numeros em JSON");
+
+            var csSample = "public class App { // note\n int x = 7; }";
+            var csTokens = SyntaxHighlighter.Tokenize(csSample, "csharp");
+            Assert(string.Concat(csTokens.ConvertAll(t => t.Text)) == csSample
+                && csTokens.Exists(t => t.Kind == SyntaxTokenKind.Keyword && t.Text == "public")
+                && csTokens.Exists(t => t.Kind == SyntaxTokenKind.TypeOrIdentifier && t.Text == "App")
+                && csTokens.Exists(t => t.Kind == SyntaxTokenKind.Comment),
+                "Chat Text Scenario 3: SyntaxHighlighter tokeniza C# corretamente");
+
+            var unknownTokens = SyntaxHighlighter.Tokenize("raw text 123", "unknownlang");
+            Assert(unknownTokens.Count == 1 && unknownTokens[0].Kind == SyntaxTokenKind.Plain && unknownTokens[0].Text == "raw text 123",
+                "Chat Text Scenario 3: linguagem desconhecida degrada para texto simples");
+
+            // Scenario 4 & 5: Web links vs internal file references vs unsafe schemes
+            var linkInlines = MarkdownParser.ParseInlines(
+                "Veja [Documentacao](https://example.com/docs) ou https://github.com/whitesnowland/aukai. Arquivo [soul.md](file:///home/aukai/assistant/soul.md) e [unsafe](javascript:alert(1)) e [bad](cmd:calc).");
+            Assert(linkInlines.Exists(s => s.Kind == MarkdownInlineKind.WebLink && s.Text == "Documentacao" && s.Url == "https://example.com/docs"),
+                "Chat Text Scenario 4: link Markdown https vira WebLink clicavel");
+            Assert(linkInlines.Exists(s => s.Kind == MarkdownInlineKind.WebLink && s.Url == "https://github.com/whitesnowland/aukai"),
+                "Chat Text Scenario 4: URL direta https sem ponto final vira WebLink clicavel");
+            Assert(linkInlines.Exists(s => s.Kind == MarkdownInlineKind.FileReference && s.Text == "soul.md" && s.Url == null)
+                && !linkInlines.Exists(s => (s.Text ?? string.Empty).Contains("file:///")),
+                "Chat Text Scenario 4: referencia file:// vira FileReference neutro sem expor caminho bruto");
+            Assert(!linkInlines.Exists(s => s.Kind == MarkdownInlineKind.WebLink && ((s.Url ?? string.Empty).Contains("javascript") || (s.Url ?? string.Empty).Contains("cmd")))
+                && linkInlines.Exists(s => s.Kind == MarkdownInlineKind.Plain && s.Text == "unsafe")
+                && linkInlines.Exists(s => s.Kind == MarkdownInlineKind.Plain && s.Text == "bad"),
+                "Chat Text Scenario 5: esquemas inseguros (javascript:, cmd:) permanecem inertes");
+
+            // Scenario 6: Unclosed code block during streaming degrades cleanly
+            var streamingCode = "Texto inicial\n```csharp\nvar x = 1;";
+            var streamBlocks = MarkdownParser.ParseBlocks(streamingCode);
+            Assert(streamBlocks.Count == 2
+                && streamBlocks[1].Kind == MarkdownBlockKind.CodeBlock
+                && streamBlocks[1].Language == "csharp"
+                && streamBlocks[1].RawText == "var x = 1;",
+                "Chat Text Scenario 6: bloco de codigo ainda aberto durante streaming renderiza sem perda");
+
+            // Extra edge cases (SQL, Bash, XML, escaped/code pipes in tables, balanced URL parens, angle-bracket URL, extra unsafe schemes)
+            var sqlSample = "-- query\nSELECT * FROM users WHERE id = 10;";
+            var sqlTokens = SyntaxHighlighter.Tokenize(sqlSample, "sql");
+            Assert(string.Concat(sqlTokens.ConvertAll(t => t.Text)) == sqlSample
+                && sqlTokens.Exists(t => t.Kind == SyntaxTokenKind.Comment)
+                && sqlTokens.Exists(t => t.Kind == SyntaxTokenKind.Keyword && t.Text == "SELECT")
+                && sqlTokens.Exists(t => t.Kind == SyntaxTokenKind.Number && t.Text == "10"),
+                "Chat Text Scenario 3: SyntaxHighlighter tokeniza SQL com reconstrucao fiel");
+
+            var bashSample = "# deploy\necho \"ok\" && exit 0";
+            var bashTokens = SyntaxHighlighter.Tokenize(bashSample, "bash");
+            Assert(string.Concat(bashTokens.ConvertAll(t => t.Text)) == bashSample
+                && bashTokens.Exists(t => t.Kind == SyntaxTokenKind.Comment)
+                && bashTokens.Exists(t => t.Kind == SyntaxTokenKind.Keyword && t.Text == "echo")
+                && bashTokens.Exists(t => t.Kind == SyntaxTokenKind.String && t.Text == "\"ok\""),
+                "Chat Text Scenario 3: SyntaxHighlighter tokeniza Bash com reconstrucao fiel");
+
+            var xmlSample = "<!-- c --><Border CornerRadius=\"8\" />";
+            var xmlTokens = SyntaxHighlighter.Tokenize(xmlSample, "xaml");
+            Assert(string.Concat(xmlTokens.ConvertAll(t => t.Text)) == xmlSample
+                && xmlTokens.Exists(t => t.Kind == SyntaxTokenKind.Comment)
+                && xmlTokens.Exists(t => t.Kind == SyntaxTokenKind.Keyword && t.Text == "Border")
+                && xmlTokens.Exists(t => t.Kind == SyntaxTokenKind.String && t.Text == "\"8\""),
+                "Chat Text Scenario 3: SyntaxHighlighter tokeniza XAML/XML com reconstrucao fiel");
+
+            var pipeTable = "| Expr | Nota |\n| --- | --- |\n| `a | b` | x \\| y |";
+            var pipeBlocks = MarkdownParser.ParseBlocks(pipeTable);
+            Assert(pipeBlocks.Count == 1 && pipeBlocks[0].Kind == MarkdownBlockKind.Table
+                && pipeBlocks[0].TableRows[0][0].Exists(s => s.Kind == MarkdownInlineKind.Code && s.Text == "a | b")
+                && pipeBlocks[0].TableRows[0][1].Exists(s => s.Text.Contains("x | y")),
+                "Chat Text Scenario 2: pipes em codigo inline e escapados nao quebram colunas da tabela");
+
+            var extraLinks = MarkdownParser.ParseInlines(
+                "Wiki [C](https://en.wikipedia.org/wiki/C_(programming_language)), <https://example.org/a> e [d](data:text/html,hi) [v](vbscript:x) [m](ms-settings:home)");
+            Assert(extraLinks.Exists(s => s.Kind == MarkdownInlineKind.WebLink && s.Url == "https://en.wikipedia.org/wiki/C_(programming_language)")
+                && extraLinks.Exists(s => s.Kind == MarkdownInlineKind.WebLink && s.Url == "https://example.org/a")
+                && !extraLinks.Exists(s => s.Kind == MarkdownInlineKind.WebLink && ((s.Url ?? string.Empty).StartsWith("data:") || (s.Url ?? string.Empty).StartsWith("vbscript:") || (s.Url ?? string.Empty).StartsWith("ms-settings:"))),
+                "Chat Text Scenario 4 & 5: parenteses balanceados, URL entre <> e esquemas data/vbscript/ms-settings tratados com seguranca");
         }
     }
 }
