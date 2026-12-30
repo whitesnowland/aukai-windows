@@ -52,6 +52,9 @@ namespace AukaiWindowsApp
         private StringBuilder _streamingBuffer;
         private Border _streamingBubble;
         private bool _isSending;
+        private int _streamingGeneration;
+        private long _lastStreamRenderMs;
+        private bool _streamRenderScheduled;
         private bool _chatInitialScrollPending;
         private bool _isLoadingOlderHistory;
 
@@ -1399,10 +1402,13 @@ namespace AukaiWindowsApp
             if (string.IsNullOrEmpty(text)) return;
 
             _isSending = true;
+            _streamingGeneration++;
             _chatInput.Text = string.Empty;
             if (_sendButton != null) _sendButton.IsEnabled = false;
             _streamingBuffer = new StringBuilder();
             _streamingBubble = null;
+            _lastStreamRenderMs = 0;
+            _streamRenderScheduled = false;
             if (_typingPanel != null) _typingPanel.Visibility = Visibility.Visible;
 
             try
@@ -1423,6 +1429,8 @@ namespace AukaiWindowsApp
             finally
             {
                 _isSending = false;
+                _streamingGeneration++;
+                _streamRenderScheduled = false;
                 _streamingBuffer = null;
                 _streamingBubble = null;
                 DispatcherQueue.TryEnqueue(RenderCurrentScreen);
@@ -1434,9 +1442,38 @@ namespace AukaiWindowsApp
             if (_chatStack == null || _streamingBuffer == null) return;
             _streamingBuffer.Append(chunk);
 
+            long now = Environment.TickCount64;
+            if (_streamingBubble == null || now - _lastStreamRenderMs >= 60)
+            {
+                RenderStreamingBuffer();
+                return;
+            }
+
+            if (!_streamRenderScheduled)
+            {
+                _streamRenderScheduled = true;
+                int expectedGen = _streamingGeneration;
+                _ = Task.Delay(60).ContinueWith(_ => DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (expectedGen != _streamingGeneration) return;
+                    _streamRenderScheduled = false;
+                    RenderStreamingBuffer();
+                }));
+            }
+        }
+
+        private void RenderStreamingBuffer()
+        {
+            if (_chatStack == null || _streamingBuffer == null || !_isSending || _streamingBuffer.Length == 0) return;
+            _lastStreamRenderMs = Environment.TickCount64;
+
+            bool isNewBubble = _streamingBubble == null;
+            bool shouldAutoScroll = isNewBubble
+                || (_chatScroll != null && (_chatScroll.ScrollableHeight - _chatScroll.VerticalOffset) <= 64);
+
             var isDark = IsDarkAppTheme();
             var rendered = MarkdownRichTextRenderer.Render(_streamingBuffer.ToString(), isDark);
-            if (_streamingBubble == null)
+            if (isNewBubble)
             {
                 _streamingBubble = new Border
                 {
@@ -1459,7 +1496,10 @@ namespace AukaiWindowsApp
                 _streamingBubble.Child = rendered;
             }
 
-            _chatScroll?.ChangeView(null, _chatScroll.ScrollableHeight, null);
+            if (shouldAutoScroll)
+            {
+                _chatScroll?.ChangeView(null, _chatScroll.ScrollableHeight, null);
+            }
         }
 
         private UIElement CreateMessageBlock(ChatMessage msg, bool isDark)
